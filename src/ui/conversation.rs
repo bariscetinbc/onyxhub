@@ -5557,16 +5557,23 @@ fn render_message_row(
         let mut swipe_replied = false;
         let swipe_id = ui.scope_id().with("mob-bubble-swipe");
         if allow_bubble_swipe && !multi_select && !link_or_contact_clicked && bubble_rect.width() > 4.0 {
-            let (primary_down, primary_released, press_origin, latest_pos) = ui.ctx().input(|i| {
-                (
-                    i.pointer.primary_down(),
-                    i.pointer.primary_released(),
-                    i.pointer.press_origin(),
-                    i.pointer.latest_pos(),
-                )
-            });
+            let (focused, primary_down, primary_released, press_origin, latest_pos) =
+                ui.ctx().input(|i| {
+                    (
+                        i.focused,
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.pointer.press_origin(),
+                        i.pointer.latest_pos(),
+                    )
+                });
+            if !focused {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp::<Option<(u64, bool)>>(swipe_id, None);
+                });
+            }
             let mut updated_this_row = false;
-            if primary_down {
+            if focused && primary_down {
                 if let (Some(start), Some(cur)) = (press_origin, latest_pos) {
                     if start.x > 36.0 && bubble_rect.contains(start) {
                         let dx = cur.x - start.x;
@@ -5615,7 +5622,7 @@ fn render_message_row(
                     }
                 }
             }
-            if primary_released {
+            if focused && primary_released {
                 let recorded: Option<(u64, bool)> =
                     ui.ctx().data(|d| d.get_temp(swipe_id)).flatten();
                 if let Some((mid, triggered)) = recorded {

@@ -1472,6 +1472,14 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 &mut app.settings.send_message_sound,
                 &mut app.dirty,
             );
+            toggle_row(
+                ui,
+                palette,
+                "Incoming open-chat chime",
+                "Play a soft tone when a new message arrives in the chat you have open.",
+                &mut app.settings.incoming_chat_sound,
+                &mut app.dirty,
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Send Test Notification").clicked() {
                     let active_target = app
@@ -1511,6 +1519,9 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
                 if ui.button("Test Send Sound").clicked() {
                     crate::desktop_services::play_send_sound();
+                }
+                if ui.button("Test Incoming Chime").clicked() {
+                    crate::desktop_services::play_incoming_sound();
                 }
             });
             let pending_sched = app.scheduled_messages.len() + app.reminders.len();
@@ -2023,6 +2034,40 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     .size(11.0)
                     .color(palette.dim),
             );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Custom CSS for web apps")
+                    .size(13.0)
+                    .color(palette.text),
+            );
+            if ui
+                .add(
+                    TextEdit::multiline(&mut app.settings.custom_web_css)
+                        .desired_rows(3)
+                        .desired_width(ui.available_width().max(120.0))
+                        .font(egui::FontId::monospace(11.5))
+                        .hint_text("Optional CSS applied to embedded web apps (e.g. body { font-size: 15px; })"),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Apply Custom CSS & Reload").clicked() {
+                    app.teams.close_all();
+                    app.dirty = true;
+                    app.push_toast(
+                        "Custom CSS Saved",
+                        "Embedded web apps will reload with your styling.",
+                        "Network",
+                    );
+                }
+                if !app.settings.custom_web_css.is_empty() && ui.button("Clear CSS").clicked() {
+                    app.settings.custom_web_css.clear();
+                    app.teams.close_all();
+                    app.dirty = true;
+                }
+            });
         }
     });
 }

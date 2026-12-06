@@ -552,14 +552,9 @@ pub fn play_notification_tone(tone: crate::model::NotificationTone) {
     }
 }
 
-/// Generates a soft 85ms rising-pop RIFF/WAVE mono PCM buffer (22050 Hz, 16-bit)
-/// matching `OnyxSoundHelper.java` for cross-platform message-sent feedback.
-pub fn generate_send_pop_wav() -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 22_050;
-    let num_samples = (SAMPLE_RATE as f64 * 0.085) as usize;
-    let data_bytes = (num_samples * 2) as u32;
+fn build_mono_pcm_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
     let riff_size = 36u32 + data_bytes;
-
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&riff_size.to_le_bytes());
@@ -568,13 +563,24 @@ pub fn generate_send_pop_wav() -> Vec<u8> {
     wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
     wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
     wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // Byte rate
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // Byte rate
     wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
     wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
 
+/// Generates a soft 85ms rising-pop RIFF/WAVE mono PCM buffer (22050 Hz, 16-bit)
+/// matching `OnyxSoundHelper.java` for cross-platform message-sent feedback.
+pub fn generate_send_pop_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    let num_samples = (SAMPLE_RATE as f64 * 0.085) as usize;
+    let mut samples = Vec::with_capacity(num_samples);
     let mut phase = 0.0_f64;
     for i in 0..num_samples {
         let t = i as f64 / num_samples as f64;
@@ -584,35 +590,54 @@ pub fn generate_send_pop_wav() -> Vec<u8> {
         let decay = (-5.0 * t).exp();
         let sample = (phase.sin() * attack * decay * 0.35 * i16::MAX as f64)
             .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-        wav.extend_from_slice(&sample.to_le_bytes());
+        samples.push(sample);
     }
-    wav
+    build_mono_pcm_wav(SAMPLE_RATE, &samples)
 }
 
-/// Plays a subtle pop sound when the user sends a message.
-pub fn play_send_sound() {
-    #[cfg(target_os = "android")]
-    {
-        crate::android_bridge::android_play_send_sound();
-        return;
+/// Generates a soft 120ms two-note chime RIFF/WAVE mono PCM buffer (22050 Hz, 16-bit)
+/// matching `OnyxSoundHelper.java` for in-chat incoming message chimes.
+pub fn generate_incoming_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    let num_samples = (SAMPLE_RATE as f64 * 0.120) as usize;
+    let mut samples = Vec::with_capacity(num_samples);
+    let mut phase = 0.0_f64;
+    for i in 0..num_samples {
+        let t = i as f64 / num_samples as f64;
+        let freq = if t < 0.45 { 660.0 } else { 880.0 };
+        phase += 2.0 * std::f64::consts::PI * freq / SAMPLE_RATE as f64;
+        let attack = (i as f64 / (SAMPLE_RATE as f64 * 0.008)).min(1.0);
+        let decay = (-4.5 * t).exp();
+        let sample = (phase.sin() * attack * decay * 0.28 * i16::MAX as f64)
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        samples.push(sample);
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = std::thread::Builder::new()
-            .name("obsidian-send-sound".to_owned())
-            .spawn(move || {
-                let wav_path = crate::model::app_data_dir().join("send_pop.wav");
-                let wav_ready = if wav_path.metadata().map(|m| m.len() > 44).unwrap_or(false) {
-                    true
-                } else {
-                    if let Some(parent) = wav_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::write(&wav_path, generate_send_pop_wav()).is_ok()
-                };
+    build_mono_pcm_wav(SAMPLE_RATE, &samples)
+}
 
-                #[cfg(target_os = "linux")]
-                {
+#[cfg(not(target_os = "android"))]
+fn spawn_cached_wav_playback(
+    thread_name: &str,
+    wav_filename: &'static str,
+    wav_builder: fn() -> Vec<u8>,
+    try_linux_send_theme: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let wav_path = crate::model::app_data_dir().join(wav_filename);
+            let wav_ready = if wav_path.metadata().map(|m| m.len() > 44).unwrap_or(false) {
+                true
+            } else {
+                if let Some(parent) = wav_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&wav_path, wav_builder()).is_ok()
+            };
+
+            #[cfg(target_os = "linux")]
+            {
+                if try_linux_send_theme {
                     let system_sounds = [
                         "/usr/share/sounds/freedesktop/stereo/message-sent-instant.oga",
                         "/usr/share/sounds/ocean/stereo/message-sent-instant.oga",
@@ -634,21 +659,23 @@ pub fn play_send_sound() {
                             }
                         }
                     }
-                    if wav_ready {
-                        for player in ["paplay", "pw-play", "aplay"] {
-                            if std::process::Command::new(player)
-                                .arg(&wav_path)
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false)
-                            {
-                                return;
-                            }
+                }
+                if wav_ready {
+                    for player in ["paplay", "pw-play", "aplay"] {
+                        if std::process::Command::new(player)
+                            .arg(&wav_path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                        {
+                            return;
                         }
                     }
+                }
+                if try_linux_send_theme {
                     let _ = std::process::Command::new("canberra-gtk-play")
                         .args(["-i", "message-sent-instant"])
                         .stdin(std::process::Stdio::null())
@@ -656,62 +683,99 @@ pub fn play_send_sound() {
                         .stderr(std::process::Stdio::null())
                         .status();
                 }
-                #[cfg(target_os = "macos")]
-                {
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut ok = false;
+                if try_linux_send_theme {
                     let pop = "/System/Library/Sounds/Pop.aiff";
-                    let ok = if Path::new(pop).is_file() {
-                        std::process::Command::new("afplay")
+                    if Path::new(pop).is_file() {
+                        ok = std::process::Command::new("afplay")
                             .args(["-v", "0.45", pop])
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status()
                             .map(|s| s.success())
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !ok && wav_ready {
-                        let _ = std::process::Command::new("afplay")
-                            .arg(&wav_path)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
+                            .unwrap_or(false);
                     }
                 }
-                #[cfg(target_os = "windows")]
-                {
-                    let played = if wav_ready {
-                        let ps = "(New-Object Media.SoundPlayer $env:OBS_SEND_WAV).PlaySync()";
-                        std::process::Command::new("powershell")
-                            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-                            .env("OBS_SEND_WAV", &wav_path)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !played {
-                        let _ = std::process::Command::new("powershell")
-                            .args([
-                                "-NoProfile",
-                                "-WindowStyle",
-                                "Hidden",
-                                "-Command",
-                                "[System.Media.SystemSounds]::Asterisk.Play()",
-                            ])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                    }
+                if !ok && wav_ready {
+                    let _ = std::process::Command::new("afplay")
+                        .arg(&wav_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
                 }
-            });
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let played = if wav_ready {
+                    let ps = "(New-Object Media.SoundPlayer $env:OBS_SEND_WAV).PlaySync()";
+                    std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+                        .env("OBS_SEND_WAV", &wav_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !played {
+                    let _ = std::process::Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            "[System.Media.SystemSounds]::Asterisk.Play()",
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        });
+}
+
+/// Plays a subtle pop sound when the user sends a message.
+pub fn play_send_sound() {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::android_play_send_sound();
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        spawn_cached_wav_playback(
+            "obsidian-send-sound",
+            "send_pop.wav",
+            generate_send_pop_wav,
+            true,
+        );
+    }
+}
+
+/// Plays a gentle tone when a new message arrives in the open chat.
+pub fn play_incoming_sound() {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::android_play_incoming_sound();
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        spawn_cached_wav_playback(
+            "obsidian-incoming-sound",
+            "incoming_chime.wav",
+            generate_incoming_chime_wav,
+            false,
+        );
     }
 }
 
@@ -2761,5 +2825,24 @@ mod link_preview_tests {
             .max()
             .unwrap_or(0);
         assert!(max_abs > 1000, "generated send pop should not be silent");
+    }
+
+    #[test]
+    fn generates_valid_incoming_chime_wav() {
+        let wav = generate_incoming_chime_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        let expected_samples = (22_050.0 * 0.120) as usize;
+        assert_eq!(wav.len(), 44 + expected_samples * 2);
+        let max_abs = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_abs > 1000, "generated incoming chime should not be silent");
     }
 }

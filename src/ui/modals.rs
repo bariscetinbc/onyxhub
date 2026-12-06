@@ -691,7 +691,7 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
         "Edit Account Profile"
     };
     let modal_size = if is_creating {
-        vec2(564.0, 558.0)
+        vec2(564.0, 606.0)
     } else {
         vec2(450.0, 356.0)
     };
@@ -790,10 +790,15 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                         .color(palette.secondary),
                 );
                 let providers = AccountProvider::all();
-                let tile_w = ((ui.available_width() - 8.0) / 2.0).floor();
+                let tile_cols = if ui.available_width() < 340.0 { 1 } else { 2 };
+                let tile_w = if tile_cols == 1 {
+                    ui.available_width().floor().max(120.0)
+                } else {
+                    ((ui.available_width() - 8.0) / 2.0).floor().max(120.0)
+                };
                 let tile_h = 42.0;
                 egui::Grid::new("provider-picker-grid")
-                    .num_columns(2)
+                    .num_columns(tile_cols)
                     .spacing(vec2(8.0, 7.0))
                     .show(ui, |ui| {
                         for (idx, &prov) in providers.iter().enumerate() {
@@ -862,14 +867,15 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                                     true,
                                 );
 
-                                ui.painter().text(
+                                let text_painter = ui.painter().with_clip_rect(draw_r.shrink(2.0));
+                                text_painter.text(
                                     pos2(draw_r.left() + 45.0, draw_r.center().y - 6.5),
                                     Align2::LEFT_CENTER,
                                     prov.label(),
                                     FontId::proportional(12.8),
                                     palette.text,
                                 );
-                                ui.painter().text(
+                                text_painter.text(
                                     pos2(draw_r.left() + 45.0, draw_r.center().y + 8.0),
                                     Align2::LEFT_CENTER,
                                     prov.tagline(),
@@ -886,7 +892,7 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                                 }
                             }
 
-                            if (idx + 1) % 2 == 0 {
+                            if (idx + 1) % tile_cols == 0 {
                                 ui.end_row();
                             }
                         }
@@ -3404,9 +3410,17 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         let media_box = stage_r.shrink2(vec2(arrow_pad, pad_v));
 
                         // 1. Two-finger pinch-to-zoom & pan (check unconditionally before hover checks)
-                        let (now, multi_touch) = ctx.input(|i| (i.time, i.multi_touch()));
+                        let (now, window_focused, multi_touch) =
+                            ctx.input(|i| (i.time, i.focused, i.multi_touch()));
                         let mut multi_touch_active = false;
-                        if let Some(mt) = multi_touch {
+                        if !window_focused {
+                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                lb.pinch_active = false;
+                                lb.swipe_offset = [0.0, 0.0];
+                                lb.swipe_axis = 0;
+                                lb.swipe_velocity_x = 0.0;
+                            }
+                        } else if let Some(mt) = multi_touch {
                             if (stage_r.contains(mt.center_pos) || lb_snapshot.pinch_active)
                                 && main_tex.is_some()
                                 && !current.is_video
@@ -3569,7 +3583,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         }
 
                         let cur_zoom = app.lightbox_image.as_ref().map(|lb| lb.zoom).unwrap_or(1.0);
-                        if !pinch_active_now {
+                        if window_focused && !pinch_active_now {
                             if cur_zoom > 1.01 && main_tex.is_some() && !current.is_video {
                                 if let Some(lb) = app.lightbox_image.as_mut() {
                                     lb.swipe_offset = [0.0, 0.0];

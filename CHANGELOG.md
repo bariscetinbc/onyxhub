@@ -2,6 +2,17 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.7.0
+
+### Android Web Sign-In, Chat Chimes, New Services & Code-Review Polish
+- **Android Teams & Web App Sign-In Overhaul**: Added sign-in pop-up window support (Microsoft account pickers, Google OAuth, Okta/ADFS/Duo/Ping/OneLogin) with in-app and hardware Back closing popups first, allowed Microsoft Authenticator and MFA app links to open cleanly while still blocking messenger-app takeovers, flushed web login cookies immediately on app pause, matched the device's real Chrome WebView version, and replaced WebView's grey placeholder on unstarted videos.
+- **Soft Incoming Open-Chat Chime**: Added a gentle two-note chime when a new message arrives in the conversation you currently have open (respecting global mute, quiet hours, chat mute, and phone ringer mode), with a toggle and test button in Settings -> Notifications.
+- **One-Tap Mark All Read on Mobile**: Added a Mark All Read button right in the phone inbox header and overflow menu whenever there are unread messages.
+- **Google Chat, Element (Matrix) & Custom Web CSS**: Added built-in **Google Chat** and **Element (Matrix)** web app profiles with custom vector badges, responsive Add Account picker layout, and an optional Custom CSS editor for embedded desktop web apps in Settings -> Advanced.
+- **Touch Interruption & Open-Chat Accuracy Fixes**: Automatically reset interrupted Android swipes, long-presses, and photo lightbox drags when focus is lost (such as pulling down the notification shade), and fixed open-chat detection so messages arriving while locked, in Settings, or on the mobile Inbox list properly increment unread badges and trigger notifications instead of being marked read.
+
+---
+
 ## v2.5.4
 
 ### Message Bubble Spacing Fix

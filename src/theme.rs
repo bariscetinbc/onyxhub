@@ -1894,6 +1894,39 @@ pub fn paint_provider_badge(
                     ];
                     painter.add(egui::Shape::convex_polygon(tail, fg, Stroke::NONE));
                 }
+                AccountProvider::GoogleChat => {
+                    painter.circle_filled(center, radius, main_col);
+                    let back_r = Rect::from_center_size(
+                        center + vec2(-radius * 0.10, -radius * 0.14),
+                        vec2(radius * 0.88, radius * 0.62),
+                    );
+                    let front_r = Rect::from_center_size(
+                        center + vec2(radius * 0.10, radius * 0.12),
+                        vec2(radius * 0.88, radius * 0.62),
+                    );
+                    painter.rect_filled(
+                        back_r,
+                        CornerRadius::same((radius * 0.18).round() as u8),
+                        fg,
+                    );
+                    painter.rect_stroke(
+                        front_r,
+                        CornerRadius::same((radius * 0.18).round() as u8),
+                        Stroke::new(sw, main_col),
+                        StrokeKind::Outside,
+                    );
+                    painter.rect_filled(
+                        front_r,
+                        CornerRadius::same((radius * 0.18).round() as u8),
+                        fg,
+                    );
+                }
+                AccountProvider::Element => {
+                    painter.circle_filled(center, radius, main_col);
+                    let arc_s = Stroke::new((sw * 1.1).max(1.4), fg);
+                    painter.circle_stroke(center, radius * 0.44, arc_s);
+                    painter.circle_filled(center, (radius * 0.16).max(1.6), fg);
+                }
                 AccountProvider::CustomWeb => {
                     let tile = Rect::from_center_size(center, vec2(radius * 1.9, radius * 1.9));
                     painter.rect_filled(

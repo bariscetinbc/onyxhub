@@ -535,8 +535,13 @@ impl eframe::App for ObsidianApp {
             self.desired_webview.take()
         };
         if self.frames_drawn >= 4 {
-            self.teams
-                .sync_embedded(frame, &ctx, desired, &self.settings.webview_proxy_url);
+            self.teams.sync_embedded(
+                frame,
+                &ctx,
+                desired,
+                &self.settings.webview_proxy_url,
+                &self.settings.custom_web_css,
+            );
         }
 
         // Keep GTK event loop responsive on Linux ONLY when a GTK/wry WebView is visible

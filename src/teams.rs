@@ -748,19 +748,36 @@ impl TeamsManager {
         0
     }
 
-    /// Synchronizes pure built-in in-window WebViews with the active egui canvas rect.
-    /// On Linux with Qt6WebEngine installed, embeds full Chromium (native WebRTC for
-    /// Microsoft Teams voice/video calls!). Falls back cleanly to built-in wry WebKitGTK.
-    pub fn sync_embedded(
-        &mut self,
-        frame: &eframe::Frame,
-        ctx: &egui::Context,
-        target: Option<(u64, String, egui::Rect)>,
-        proxy_url: &str,
-    ) {
-        #[cfg(target_os = "android")]
-        {
-            let _ = (frame, proxy_url);
+#[cfg(any(not(target_os = "android"), test))]
+pub fn build_web_init_script(custom_css: &str) -> String {
+    #[cfg(not(target_os = "android"))]
+    let mut script = DARK_INIT_JS.to_owned();
+    #[cfg(target_os = "android")]
+    let mut script = String::new();
+    let trimmed = custom_css.trim();
+    if !trimmed.is_empty() {
+        let json_css = serde_json::to_string(trimmed).unwrap_or_else(|_| "\"\"".to_owned());
+        script.push_str(&format!(
+            "\n(function(){{try{{var id='onyxhub-custom-css';var el=document.getElementById(id)||document.createElement('style');el.id=id;el.textContent={json_css};(document.head||document.documentElement).appendChild(el);}}catch(_){{}}}})();"
+        ));
+    }
+    script
+}
+
+/// Synchronizes pure built-in in-window WebViews with the active egui canvas rect.
+/// On Linux with Qt6WebEngine installed, embeds full Chromium (native WebRTC for
+/// Microsoft Teams voice/video calls!). Falls back cleanly to built-in wry WebKitGTK.
+pub fn sync_embedded(
+    &mut self,
+    frame: &eframe::Frame,
+    ctx: &egui::Context,
+    target: Option<(u64, String, egui::Rect)>,
+    proxy_url: &str,
+    custom_web_css: &str,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (frame, proxy_url, custom_web_css);
             let Some((account_id, raw_url, egui_rect)) = target else {
                 self.hide_all();
                 return;
@@ -880,13 +897,14 @@ impl TeamsManager {
             let nav_tx = self.pending_nav_tx.clone();
             let wry_unread = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let wry_unread_cb = std::sync::Arc::clone(&wry_unread);
+            let init_script = Self::build_web_init_script(custom_web_css);
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_bounds(wry_rect)
                 .with_visible(true)
                 .with_autoplay(true)
                 .with_clipboard(true)
                 .with_background_color((6, 11, 14, 255))
-                .with_initialization_script(DARK_INIT_JS)
+                .with_initialization_script(init_script)
                 .with_document_title_changed_handler(move |title| {
                     wry_unread_cb.store(
                         parse_unread_from_title(&title),
@@ -1158,5 +1176,15 @@ mod tests {
         assert_eq!(parse_unread_from_title("• (2) Discord"), 2);
         assert_eq!(parse_unread_from_title("* Slack"), 1);
         assert_eq!(parse_unread_from_title("Microsoft Teams"), 0);
+    }
+
+    #[test]
+    fn builds_custom_css_init_script_safely() {
+        let empty = TeamsManager::build_web_init_script("   \n ");
+        assert!(!empty.contains("onyxhub-custom-css"));
+        let with_css =
+            TeamsManager::build_web_init_script("body { color: 'white';\nfont-size: 15px; }");
+        assert!(with_css.contains("onyxhub-custom-css"));
+        assert!(with_css.contains("font-size: 15px;"));
     }
 }

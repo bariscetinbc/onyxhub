@@ -33,6 +33,15 @@ public final class OnyxMainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        try {
+            OnyxWebViewHost.flushCookies();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent != null) {

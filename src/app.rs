@@ -2797,9 +2797,18 @@ impl ObsidianApp {
         let away_cfg_in_quiet = self.in_quiet_hours();
         let away_cfg_msg = self.settings.away_reply_message.trim().to_owned();
         let send_read_receipts = self.settings.send_read_receipts;
+        let chat_screen_visible = is_chat_screen_visible(
+            self.window_focused,
+            self.locked,
+            cfg!(target_os = "android"),
+            self.view,
+            self.mobile_tab,
+            self.mobile_show_conversation,
+        );
         let mut notify_info: Option<(u64, u64, String, String, String, String)> = None;
         let mut away_reply_target: Option<(u64, u64, String)> = None;
         let mut open_chat_mark_read: Option<(String, String, Option<String>)> = None;
+        let mut play_open_chat_chime = false;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if !acc.live_synced {
@@ -2979,7 +2988,7 @@ impl ObsidianApp {
             }
 
             let is_open_chat =
-                is_active_account && acc.active_chat_id == Some(chat.id) && self.window_focused;
+                is_active_account && acc.active_chat_id == Some(chat.id) && chat_screen_visible;
             let preview_text = if !lm.body.trim().is_empty() {
                 lm.body.clone()
             } else if let Some(cap) = &lm.media_caption {
@@ -2992,6 +3001,8 @@ impl ObsidianApp {
                 "New message".to_owned()
             };
             let is_recent_msg = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 300;
+            play_open_chat_chime =
+                !lm.outgoing && is_open_chat && !from_journal_replay && is_recent_msg && !acc_muted && !chat.muted;
             if !lm.outgoing && is_open_chat && !from_journal_replay {
                 if send_read_receipts && is_live_connected && !lm.wa_id.is_empty() {
                     if let Some(cjid) = chat.wa_jid.clone() {
@@ -3137,6 +3148,9 @@ impl ObsidianApp {
             }
         }
 
+        if play_open_chat_chime {
+            self.play_open_chat_incoming_sound();
+        }
         if let Some((jid, wa_id, sender_jid)) = open_chat_mark_read {
             if let Some(live) = &self.live {
                 live.send(LiveCommand::MarkRead {
@@ -3710,6 +3724,16 @@ impl ObsidianApp {
             && self.screenshot_path.is_none()
         {
             crate::desktop_services::play_send_sound();
+        }
+    }
+
+    pub fn play_open_chat_incoming_sound(&self) {
+        if self.settings.incoming_chat_sound
+            && !self.settings.global_mute
+            && !self.in_quiet_hours()
+            && self.screenshot_path.is_none()
+        {
+            crate::desktop_services::play_incoming_sound();
         }
     }
 
@@ -8370,7 +8394,10 @@ pub fn swatch_index_for_provider(provider: AccountProvider) -> usize {
         .iter()
         .position(|c| *c == target)
         .unwrap_or(match provider {
-            AccountProvider::WhatsApp | AccountProvider::AppleMessages => 0,
+            AccountProvider::WhatsApp
+            | AccountProvider::AppleMessages
+            | AccountProvider::GoogleChat
+            | AccountProvider::Element => 0,
             AccountProvider::Teams => 1,
             AccountProvider::Telegram => 2,
             AccountProvider::Discord => 3,
@@ -9067,6 +9094,24 @@ pub fn should_send_away_reply(
         && (!only_quiet_hours || in_quiet_hours)
 }
 
+fn is_chat_screen_visible(
+    window_focused: bool,
+    locked: bool,
+    is_android: bool,
+    view: MainView,
+    mobile_tab: MobileTab,
+    mobile_show_conversation: bool,
+) -> bool {
+    if !window_focused || locked {
+        return false;
+    }
+    if is_android {
+        mobile_tab == MobileTab::Inbox && mobile_show_conversation
+    } else {
+        view == MainView::Chats
+    }
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
@@ -9172,6 +9217,66 @@ mod perf_tests {
         ));
         assert!(!should_send_away_reply(
             true, false, true, false, false, true, false, true
+        ));
+    }
+
+    #[test]
+    fn open_chat_visibility_respects_lock_settings_and_mobile_inbox() {
+        assert!(is_chat_screen_visible(
+            true,
+            false,
+            false,
+            MainView::Chats,
+            MobileTab::Inbox,
+            false
+        ));
+        assert!(!is_chat_screen_visible(
+            true,
+            true,
+            false,
+            MainView::Chats,
+            MobileTab::Inbox,
+            false
+        ));
+        assert!(!is_chat_screen_visible(
+            true,
+            false,
+            false,
+            MainView::Settings,
+            MobileTab::Inbox,
+            false
+        ));
+        assert!(!is_chat_screen_visible(
+            true,
+            false,
+            true,
+            MainView::Chats,
+            MobileTab::Inbox,
+            false
+        ));
+        assert!(!is_chat_screen_visible(
+            true,
+            false,
+            true,
+            MainView::Chats,
+            MobileTab::Settings,
+            true
+        ));
+        assert!(is_chat_screen_visible(
+            true,
+            false,
+            true,
+            MainView::Chats,
+            MobileTab::Inbox,
+            true
+        ));
+        assert!(!is_chat_screen_visible(
+            false,
+            false,
+            true,
+            MainView::Chats,
+            MobileTab::Inbox,
+            true
         ));
     }
 }

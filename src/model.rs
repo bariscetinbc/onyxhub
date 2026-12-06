@@ -191,6 +191,8 @@ pub struct AppSettings {
     pub notification_sound: bool,
     #[serde(default = "default_true")]
     pub send_message_sound: bool,
+    #[serde(default = "default_true")]
+    pub incoming_chat_sound: bool,
     pub global_mute: bool,
     pub quiet_hours_enabled: bool,
     pub quiet_hours_start: String,
@@ -205,6 +207,8 @@ pub struct AppSettings {
     // Privacy & Downloads
     pub download_folder: String,
     pub webview_proxy_url: String,
+    #[serde(default)]
+    pub custom_web_css: String,
     pub app_lock_enabled: bool,
     pub app_lock_pin: String,
     pub app_lock_timeout_mins: u32,
@@ -299,6 +303,7 @@ impl Default for AppSettings {
             notify_hide_when_locked: true,
             notification_sound: true,
             send_message_sound: true,
+            incoming_chat_sound: true,
             global_mute: false,
             quiet_hours_enabled: false,
             quiet_hours_start: "23:00".to_owned(),
@@ -310,6 +315,7 @@ impl Default for AppSettings {
 
             download_folder: "~/Downloads/OnyxHub".to_owned(),
             webview_proxy_url: String::new(),
+            custom_web_css: String::new(),
             app_lock_enabled: false,
             app_lock_pin: "1234".to_owned(),
             app_lock_timeout_mins: 0,
@@ -641,6 +647,8 @@ pub enum AccountProvider {
     Instagram,
     GoogleMessages,
     AppleMessages,
+    GoogleChat,
+    Element,
     CustomWeb,
 }
 
@@ -656,6 +664,8 @@ impl AccountProvider {
             Self::Instagram,
             Self::GoogleMessages,
             Self::AppleMessages,
+            Self::GoogleChat,
+            Self::Element,
             Self::CustomWeb,
         ]
     }
@@ -675,6 +685,8 @@ impl AccountProvider {
             Self::Instagram => "Instagram DMs",
             Self::GoogleMessages => "Google Messages",
             Self::AppleMessages => "Apple Messages",
+            Self::GoogleChat => "Google Chat",
+            Self::Element => "Element (Matrix)",
             Self::CustomWeb => "Custom Web App",
         }
     }
@@ -690,6 +702,8 @@ impl AccountProvider {
             Self::Instagram => "Instagram",
             Self::GoogleMessages => "Messages",
             Self::AppleMessages => "iMessage",
+            Self::GoogleChat => "GChat",
+            Self::Element => "Element",
             Self::CustomWeb => "Web App",
         }
     }
@@ -705,6 +719,8 @@ impl AccountProvider {
             Self::Instagram => "Direct inbox",
             Self::GoogleMessages => "Phone SMS & RCS",
             Self::AppleMessages => "iMessage via Mac bridge",
+            Self::GoogleChat => "Google Workspace chats",
+            Self::Element => "Decentralized Matrix chat",
             Self::CustomWeb => "Any web messenger",
         }
     }
@@ -720,6 +736,8 @@ impl AccountProvider {
             Self::Instagram => "https://www.instagram.com/direct/inbox/",
             Self::GoogleMessages => "https://messages.google.com/web",
             Self::AppleMessages => "https://chat.beeper.com/",
+            Self::GoogleChat => "https://chat.google.com/",
+            Self::Element => "https://app.element.io/",
             Self::CustomWeb => "https://",
         }
     }
@@ -735,6 +753,8 @@ impl AccountProvider {
             Self::Instagram => "instagram.com",
             Self::GoogleMessages => "messages.google.com",
             Self::AppleMessages => "BlueBubbles / Beeper bridge",
+            Self::GoogleChat => "chat.google.com",
+            Self::Element => "app.element.io",
             Self::CustomWeb => "Custom web app",
         }
     }
@@ -750,6 +770,8 @@ impl AccountProvider {
             Self::Instagram => [0xe1, 0x30, 0x6c],
             Self::GoogleMessages => [0x1a, 0x73, 0xe8],
             Self::AppleMessages => [0x34, 0xc7, 0x59],
+            Self::GoogleChat => [0x00, 0xac, 0x47],
+            Self::Element => [0x0d, 0xbd, 0x8b],
             Self::CustomWeb => [0x00, 0xa8, 0x84],
         }
     }
@@ -765,6 +787,8 @@ impl AccountProvider {
             Self::Instagram => "e.g., Brand Inbox, Personal IG",
             Self::GoogleMessages => "e.g., Pixel SMS",
             Self::AppleMessages => "e.g., iMessage (Mac Bridge)",
+            Self::GoogleChat => "e.g., Work Google Chat",
+            Self::Element => "e.g., Matrix, Open Source",
             Self::CustomWeb => "e.g., Matrix, Mattermost, Google Chat",
         }
     }

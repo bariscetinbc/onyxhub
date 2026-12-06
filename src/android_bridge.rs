@@ -226,28 +226,15 @@ mod imp {
         true
     }
 
-    pub fn android_play_send_sound() {
+    fn call_sound_helper(incoming: bool) {
         let Some(vm) = get_java_vm() else {
             return;
         };
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let _ = (|| -> jni::errors::Result<()> {
-                let ctx = match cached_app_context(env) {
-                    Some(c) => c,
-                    None => {
-                        if let Some(app) = get_android_app() {
-                            let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
-                            if !act_ptr.is_null() {
-                                let act = unsafe { JObject::from_raw(env, act_ptr) };
-                                cache_app_context_and_bg_class(env, &act, None);
-                                std::mem::forget(act);
-                            }
-                        }
-                        let Some(c) = cached_app_context(env) else {
-                            return Ok(());
-                        };
-                        c
-                    }
+                ensure_app_context_and_bg_class(env);
+                let Some(ctx) = cached_app_context(env) else {
+                    return Ok(());
                 };
                 let Some(cls) = load_app_class(
                     env,
@@ -258,9 +245,14 @@ mod imp {
                 else {
                     return Ok(());
                 };
+                let method = if incoming {
+                    jni_str!("playIncomingSound")
+                } else {
+                    jni_str!("playSendSound")
+                };
                 env.call_static_method(
                     &cls,
-                    jni_str!("playSendSound"),
+                    method,
                     jni_sig!("(Landroid/content/Context;)V"),
                     &[JValue::Object(&ctx)],
                 )?;
@@ -269,6 +261,14 @@ mod imp {
             clear_if_exception(env);
             Ok(())
         });
+    }
+
+    pub fn android_play_send_sound() {
+        call_sound_helper(false);
+    }
+
+    pub fn android_play_incoming_sound() {
+        call_sound_helper(true);
     }
 
     fn get_android_app() -> Option<AndroidApp> {
@@ -2867,6 +2867,7 @@ mod imp {
     pub fn android_record_cancel() {}
     pub fn android_notify_message(_title: &str, _body: &str) {}
     pub fn android_play_send_sound() {}
+    pub fn android_play_incoming_sound() {}
     pub fn android_notify_chat_message(
         _account_id: u64,
         _chat_id: u64,
@@ -3064,8 +3065,8 @@ pub use imp::{
     android_background_is_running, android_biometric_available, android_cancel_biometric_unlock,
     android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
-    android_open_app_battery_settings, android_open_local_file, android_play_send_sound,
-    android_record_cancel, android_record_start, android_record_stop,
+    android_open_app_battery_settings, android_open_local_file, android_play_incoming_sound,
+    android_play_send_sound, android_record_cancel, android_record_start, android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
     android_request_notification_permission, android_updates_dir, android_webview_close_all,
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,

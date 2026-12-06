@@ -407,6 +407,19 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 app.teams.go_back(aid);
                             }
                         } else {
+                            let total_mobile_unread: usize = if let Some(fid) = app.mobile_inbox_account {
+                                app.accounts
+                                    .iter()
+                                    .find(|a| a.id == fid && a.enabled)
+                                    .map(|a| a.unread_total())
+                                    .unwrap_or(0)
+                            } else {
+                                app.accounts
+                                    .iter()
+                                    .filter(|a| a.enabled && !a.provider.is_web_app())
+                                    .map(|a| a.unread_total())
+                                    .sum()
+                            };
                             let overflow_btn = icon_button(
                                 ui,
                                 palette,
@@ -417,6 +430,17 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             );
                             egui::Popup::menu(&overflow_btn).show(|ui| {
                                 ui.set_min_width(210.0);
+                                if total_mobile_unread > 0 && ui.button("Mark All Read").clicked() {
+                                    if let Some(fid) = app.mobile_inbox_account {
+                                        if app.active_account_id != fid {
+                                            app.select_account(fid);
+                                        }
+                                        app.mark_all_chats_read_active_account();
+                                    } else {
+                                        app.mark_all_chats_read_all_accounts();
+                                    }
+                                    ui.close();
+                                }
                                 if ui.button("Global Search").clicked() {
                                     app.quick_switcher_open = true;
                                     app.quick_switcher_query.clear();
@@ -456,6 +480,26 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     ui.close();
                                 }
                             });
+                            if total_mobile_unread > 0
+                                && icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::CheckDouble,
+                                    40.0,
+                                    false,
+                                    "Mark all read",
+                                )
+                                .clicked()
+                            {
+                                if let Some(fid) = app.mobile_inbox_account {
+                                    if app.active_account_id != fid {
+                                        app.select_account(fid);
+                                    }
+                                    app.mark_all_chats_read_active_account();
+                                } else {
+                                    app.mark_all_chats_read_all_accounts();
+                                }
+                            }
                             if icon_button(ui, palette, Icon::Search, 40.0, false, "Search chats")
                                 .clicked()
                             {
@@ -1353,16 +1397,24 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
 
                             if allow_row_gestures {
-                                let (primary_down, primary_released, press_origin, latest_pos) =
+                                let (focused, primary_down, primary_released, press_origin, latest_pos) =
                                     ui.ctx().input(|i| {
                                         (
+                                            i.focused,
                                             i.pointer.primary_down(),
                                             i.pointer.primary_released(),
                                             i.pointer.press_origin(),
                                             i.pointer.latest_pos(),
                                         )
                                     });
-                                if primary_down {
+                                if !focused {
+                                    long_press_state = None;
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp::<Option<u64>>(lp_consumed_id, None);
+                                        d.insert_temp::<Option<(u64, u64, i8)>>(row_swipe_id, None);
+                                    });
+                                }
+                                if focused && primary_down {
                                     if let (Some(start), Some(cur)) = (press_origin, latest_pos) {
                                         if start.x > 36.0 && rect.contains(start) {
                                             let dx = cur.x - start.x;
@@ -1437,7 +1489,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         }
                                     }
                                 }
-                                if primary_released {
+                                if focused && primary_released {
                                     let recorded: Option<(u64, u64, i8)> =
                                         ui.ctx().data(|d| d.get_temp(row_swipe_id)).flatten();
                                     if let Some((said, scid, dir)) = recorded {
@@ -1532,7 +1584,8 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
                         }
                     });
-                    if ui.ctx().input(|i| !i.pointer.primary_down()) {
+                    if ui.ctx().input(|i| !i.focused || !i.pointer.primary_down()) {
+                        long_press_state = None;
                         ui.ctx().data_mut(|d| {
                             d.insert_temp::<Option<u64>>(lp_consumed_id, None);
                             d.insert_temp::<Option<(u64, u64, i8)>>(row_swipe_id, None);

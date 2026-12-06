@@ -15,6 +15,7 @@ import java.util.concurrent.ThreadFactory;
 public final class OnyxSoundHelper {
     private static final int SAMPLE_RATE = 22050;
     private static short[] sSendPcm;
+    private static short[] sIncomingPcm;
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
@@ -47,6 +48,25 @@ public final class OnyxSoundHelper {
         }
     }
 
+    public static void playIncomingSound(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        try {
+            EXECUTOR.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (!ringerAllowsSound(appCtx)) {
+                        return;
+                    }
+                    playPcm(incomingPcm());
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static boolean ringerAllowsSound(Context ctx) {
         try {
             AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
@@ -73,6 +93,26 @@ public final class OnyxSoundHelper {
             pcm[i] = (short) (v * Short.MAX_VALUE);
         }
         sSendPcm = pcm;
+        return pcm;
+    }
+
+    private static synchronized short[] incomingPcm() {
+        if (sIncomingPcm != null) {
+            return sIncomingPcm;
+        }
+        int n = (int) (SAMPLE_RATE * 0.120);
+        short[] pcm = new short[n];
+        double phase = 0.0;
+        for (int i = 0; i < n; i++) {
+            double t = (double) i / n;
+            double freq = t < 0.45 ? 660.0 : 880.0;
+            phase += 2.0 * Math.PI * freq / SAMPLE_RATE;
+            double attack = Math.min(1.0, i / (SAMPLE_RATE * 0.008));
+            double decay = Math.exp(-4.5 * t);
+            double v = Math.sin(phase) * attack * decay * 0.28;
+            pcm[i] = (short) (v * Short.MAX_VALUE);
+        }
+        sIncomingPcm = pcm;
         return pcm;
     }
 
