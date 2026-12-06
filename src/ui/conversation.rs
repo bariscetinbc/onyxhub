@@ -4333,16 +4333,20 @@ fn render_message_row(
                             Some((n, c)) => (n.as_str(), *c),
                             None => (msg.sender.as_str(), palette.accent),
                         };
-                        ui.horizontal(|ui| {
-                            ui.add_space(4.0);
-                            render_singleline_emoji_strong(
-                                ui,
-                                sname,
-                                11.5,
-                                scol,
-                                (max_w - 24.0).max(100.0),
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            vec2((max_w - 16.0).max(100.0), 16.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(4.0);
+                                render_singleline_emoji_strong(
+                                    ui,
+                                    sname,
+                                    11.5,
+                                    scol,
+                                    (max_w - 24.0).max(100.0),
+                                );
+                            },
+                        );
                         ui.add_space(2.0);
                     }
 
@@ -4632,6 +4636,13 @@ fn render_message_row(
             max_w
         };
 
+        let inline_row_h = if emoji_only.is_some() {
+            34.0
+        } else {
+            (msg_font_size * 1.25).ceil().max(16.0)
+        };
+        let meta_top_pad = (inline_row_h - 14.0).max(0.0);
+
         let mut link_hits: Vec<(egui::Rect, String)> = Vec::new();
         let mut contact_hits: Vec<(egui::Rect, String, bool)> = Vec::new();
         let text_bubble_rect = if needs_text_bubble {
@@ -4643,11 +4654,29 @@ fn render_message_row(
                 .show(ui, |ui| {
                     ui.set_max_width(snug_w);
                     if can_inline_meta && !show_sender_header {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
-                            render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
-                        });
+                        ui.allocate_ui_with_layout(
+                            vec2(snug_w, inline_row_h),
+                            egui::Layout::left_to_right(egui::Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                render_formatted_body(
+                                    ui,
+                                    palette,
+                                    &msg.body,
+                                    msg_font_size,
+                                    &mut link_hits,
+                                );
+                                render_inline_meta_aligned(
+                                    ui,
+                                    palette,
+                                    msg,
+                                    is_group,
+                                    group_others_count,
+                                    action_msg_info,
+                                    meta_top_pad,
+                                );
+                            },
+                        );
                     } else if can_inline_meta {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
@@ -4660,28 +4689,33 @@ fn render_message_row(
                                     (snug_w - 8.0).max(80.0),
                                 );
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                render_formatted_body(
-                                    ui,
-                                    palette,
-                                    &msg.body,
-                                    msg_font_size,
-                                    &mut link_hits,
-                                );
-                                let extra_gap = (snug_w - body_max_w - meta_w - 14.0).max(0.0);
-                                if extra_gap > 8.0 {
-                                    ui.add_space(extra_gap - 8.0);
-                                }
-                                render_inline_meta(
-                                    ui,
-                                    palette,
-                                    msg,
-                                    is_group,
-                                    group_others_count,
-                                    action_msg_info,
-                                );
-                            });
+                            ui.allocate_ui_with_layout(
+                                vec2(snug_w, inline_row_h),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    render_formatted_body(
+                                        ui,
+                                        palette,
+                                        &msg.body,
+                                        msg_font_size,
+                                        &mut link_hits,
+                                    );
+                                    let extra_gap = (snug_w - body_max_w - meta_w - 14.0).max(0.0);
+                                    if extra_gap > 8.0 {
+                                        ui.add_space(extra_gap - 8.0);
+                                    }
+                                    render_inline_meta_aligned(
+                                        ui,
+                                        palette,
+                                        msg,
+                                        is_group,
+                                        group_others_count,
+                                        action_msg_info,
+                                        meta_top_pad,
+                                    );
+                                },
+                            );
                         });
                     } else {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -4877,37 +4911,48 @@ fn render_message_row(
                                             Stroke::new(2.0, col),
                                         );
                                     }
-                                    ui.horizontal(|ui| {
-                                        let elapsed = if is_playing {
-                                            (vn.duration_secs as f32 * voice_progress).round() as u32
-                                        } else {
-                                            vn.duration_secs
-                                        };
-                                        ui.label(
-                                            RichText::new(format!("{}:{:02}", elapsed / 60, elapsed % 60))
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width().max(60.0), 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let elapsed = if is_playing {
+                                                (vn.duration_secs as f32 * voice_progress).round()
+                                                    as u32
+                                            } else {
+                                                vn.duration_secs
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}:{:02}",
+                                                    elapsed / 60,
+                                                    elapsed % 60
+                                                ))
                                                 .size(10.5)
                                                 .color(palette.secondary),
-                                        );
-                                        if is_playing
-                                            && ui.small_button(format!("{voice_speed:.1}x")).clicked()
-                                        {
-                                            *action_cycle_speed = true;
-                                        }
-                                        if let Some(vpath) = &msg.media_path {
-                                            if msg.voice_transcript.is_none()
-                                                && ui
-                                                    .small_button(
-                                                        RichText::new("Transcribe")
-                                                            .size(10.0)
-                                                            .color(palette.accent),
-                                                    )
-                                                    .clicked()
+                                            );
+                                            if is_playing
+                                                && ui.small_button(format!("{voice_speed:.1}x")).clicked()
                                             {
-                                                *action_transcribe =
-                                                    Some((msg.id, std::path::PathBuf::from(vpath)));
+                                                *action_cycle_speed = true;
                                             }
-                                        }
-                                    });
+                                            if let Some(vpath) = &msg.media_path {
+                                                if msg.voice_transcript.is_none()
+                                                    && ui
+                                                        .small_button(
+                                                            RichText::new("Transcribe")
+                                                                .size(10.0)
+                                                                .color(palette.accent),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    *action_transcribe = Some((
+                                                        msg.id,
+                                                        std::path::PathBuf::from(vpath),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                    );
                                     if let Some(tr) = &msg.voice_transcript {
                                         ui.add_space(3.0);
                                         Frame::new()
@@ -5225,11 +5270,29 @@ fn render_message_row(
                                 && !msg.body.contains('\n')
                                 && msg.body.chars().count() <= 34
                             {
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                                    render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
-                                    ui.add_space(16.0);
-                                    render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
-                                });
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width().max(meta_w + 40.0), inline_row_h),
+                                    egui::Layout::left_to_right(egui::Align::Min),
+                                    |ui| {
+                                        render_formatted_body(
+                                            ui,
+                                            palette,
+                                            &msg.body,
+                                            msg_font_size,
+                                            &mut link_hits,
+                                        );
+                                        ui.add_space(16.0);
+                                        render_inline_meta_aligned(
+                                            ui,
+                                            palette,
+                                            msg,
+                                            is_group,
+                                            group_others_count,
+                                            action_msg_info,
+                                            meta_top_pad,
+                                        );
+                                    },
+                                );
                             } else {
                                 render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
                                 // Rich OpenGraph Link Preview Card
@@ -5243,32 +5306,36 @@ fn render_message_row(
                                         .inner_margin(Margin::symmetric(9, 6))
                                         .show(ui, |ui| {
                                             ui.set_max_width((max_w - 28.0).max(120.0));
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&lp.domain)
-                                                        .size(10.2)
-                                                        .strong()
-                                                        .color(palette.accent),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button(
-                                                                RichText::new("Copy")
-                                                                    .size(9.8)
-                                                                    .color(palette.secondary),
-                                                            )
-                                                            .on_hover_text("Copy link URL")
-                                                            .clicked()
-                                                        {
-                                                            copy_preview_url = true;
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                            ui.allocate_ui_with_layout(
+                                                vec2(ui.available_width().max(80.0), 18.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(&lp.domain)
+                                                            .size(10.2)
+                                                            .strong()
+                                                            .color(palette.accent),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button(
+                                                                    RichText::new("Copy")
+                                                                        .size(9.8)
+                                                                        .color(palette.secondary),
+                                                                )
+                                                                .on_hover_text("Copy link URL")
+                                                                .clicked()
+                                                            {
+                                                                copy_preview_url = true;
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
                                             ui.label(
                                                 RichText::new(&lp.title)
                                                     .size(12.2)
@@ -5311,18 +5378,34 @@ fn render_message_row(
                                             );
                                         });
                                 }
-                                ui.with_layout(
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width().max(meta_w), 14.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        render_inline_meta_rtl(ui, palette, msg, is_group, group_others_count, action_msg_info);
+                                        render_inline_meta_rtl(
+                                            ui,
+                                            palette,
+                                            msg,
+                                            is_group,
+                                            group_others_count,
+                                            action_msg_info,
+                                        );
                                     },
                                 );
                             }
                         } else {
-                            ui.with_layout(
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width().max(meta_w), 14.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    render_inline_meta_rtl(ui, palette, msg, is_group, group_others_count, action_msg_info);
+                                    render_inline_meta_rtl(
+                                        ui,
+                                        palette,
+                                        msg,
+                                        is_group,
+                                        group_others_count,
+                                        action_msg_info,
+                                    );
                                 },
                             );
                         }
@@ -5930,40 +6013,56 @@ fn paint_status_tick(
     }
 }
 
-fn render_inline_meta(
+fn render_inline_meta_aligned(
     ui: &mut Ui,
     palette: &Palette,
     msg: &Message,
     is_group: bool,
     group_others_count: Option<usize>,
     action_msg_info: &mut Option<u64>,
+    top_pad: f32,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if msg.edited {
-            ui.label(
-                RichText::new("edited")
-                    .size(10.0)
-                    .italics()
-                    .color(palette.dim),
+    const META_ROW_H: f32 = 14.0;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width().max(1.0), top_pad + META_ROW_H),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if top_pad > 0.0 {
+                ui.add_space(top_pad);
+            }
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width().max(1.0), META_ROW_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if msg.edited {
+                        ui.label(
+                            RichText::new("edited")
+                                .size(10.0)
+                                .italics()
+                                .color(palette.dim),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&msg.timestamp)
+                            .size(10.0)
+                            .color(palette.secondary),
+                    );
+                    if msg.outgoing {
+                        paint_status_tick(
+                            ui,
+                            palette,
+                            msg,
+                            is_group,
+                            group_others_count,
+                            action_msg_info,
+                        );
+                    }
+                },
             );
-        }
-        ui.label(
-            RichText::new(&msg.timestamp)
-                .size(10.0)
-                .color(palette.secondary),
-        );
-        if msg.outgoing {
-            paint_status_tick(
-                ui,
-                palette,
-                msg,
-                is_group,
-                group_others_count,
-                action_msg_info,
-            );
-        }
-    });
+        },
+    );
 }
 
 /// Right-to-left metadata row for multi-line, media, document, and voice bubbles so
@@ -8050,4 +8149,175 @@ fn render_composer_text_edit(
         }
     }
     (send_now, edit_last_sent_req)
+}
+
+#[cfg(test)]
+mod bubble_layout_tests {
+    use super::*;
+    use crate::theme::ThemeMode;
+
+    fn sample_msg(id: u64, sender: &str, outgoing: bool, timestamp: &str, body: &str) -> Message {
+        Message {
+            id,
+            wa_id: None,
+            sender: sender.to_owned(),
+            sender_jid: None,
+            outgoing,
+            timestamp_secs: 0,
+            timestamp: timestamp.to_owned(),
+            date_header: None,
+            body: body.to_owned(),
+            status: DeliveryStatus::Delivered,
+            edited: false,
+            starred: false,
+            reply_to: None,
+            attachment: None,
+            voice_note: None,
+            media_caption: None,
+            media_path: None,
+            media_spec: None,
+            location: None,
+            contact_card: None,
+            poll: None,
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            reactions: Vec::new(),
+            voice_transcript: None,
+            translated_body: None,
+        }
+    }
+
+    #[test]
+    fn mobile_bubbles_do_not_have_excess_vertical_blank_space() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| {
+            style.spacing.interact_size = vec2(36.0, 32.0);
+            style.spacing.item_spacing = vec2(7.0, 7.0);
+        });
+        let palette = Palette::for_theme(ThemeMode::Obsidian, 0.72, true);
+        let msgs = [
+            sample_msg(1, "Me", true, "10:56", ""),
+            sample_msg(2, "Me", true, "15:35", "Hi"),
+            sample_msg(
+                3,
+                "Özgür Ibo",
+                false,
+                "08:39",
+                "Gör gör, güzele bakmak sevaptır",
+            ),
+        ];
+
+        let mut heights = [0.0_f32; 3];
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 640.0))),
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    let row_spacing = ui.spacing().item_spacing.y;
+                    let mut action_download = None;
+                    let mut action_open_lightbox = None;
+                    let mut action_reply = None;
+                    let mut action_react = None;
+                    let mut action_star = None;
+                    let mut action_delete = None;
+                    let mut action_edit = None;
+                    let mut action_copy = None;
+                    let mut action_toggle_voice = None;
+                    let mut action_seek_voice = None;
+                    let mut action_cycle_speed = false;
+                    let mut action_msg_info = None;
+                    let mut action_forward = None;
+                    let mut action_open_url = None;
+                    let mut action_message_phone = None;
+                    let mut action_remind = None;
+                    let mut action_toggle_select = None;
+                    let mut action_pin_msg = None;
+                    let mut action_vote_poll = None;
+                    let mut action_translate = None;
+                    let mut action_transcribe = None;
+                    let mut action_open_emoji_react = None;
+                    let mut action_open_mobile_sheet = None;
+
+                    for (idx, msg) in msgs.iter().enumerate() {
+                        let start_y = ui.cursor().top();
+                        let sender_info = if idx == 2 {
+                            Some((msg.sender.clone(), palette.accent))
+                        } else {
+                            None
+                        };
+                        render_message_row(
+                            ui,
+                            &palette,
+                            msg,
+                            None,
+                            sender_info.as_ref(),
+                            idx == 2,
+                            None,
+                            false,
+                            false,
+                            296.0,
+                            14.0,
+                            BubbleStyle::Classic,
+                            None,
+                            0.0,
+                            1.0,
+                            &mut action_download,
+                            &mut action_open_lightbox,
+                            &mut action_reply,
+                            &mut action_react,
+                            &mut action_star,
+                            &mut action_delete,
+                            &mut action_edit,
+                            &mut action_copy,
+                            &mut action_toggle_voice,
+                            &mut action_seek_voice,
+                            &mut action_cycle_speed,
+                            &mut action_msg_info,
+                            &mut action_forward,
+                            &mut action_open_url,
+                            &mut action_message_phone,
+                            &mut action_remind,
+                            &mut action_toggle_select,
+                            &mut action_pin_msg,
+                            &mut action_vote_poll,
+                            &mut action_translate,
+                            &mut action_transcribe,
+                            &mut action_open_emoji_react,
+                            &mut action_open_mobile_sheet,
+                            true,
+                            true,
+                            false,
+                            None,
+                            false,
+                            false,
+                            false,
+                            true,
+                        );
+                        let end_y = ui.cursor().top();
+                        heights[idx] = end_y - start_y - row_spacing;
+                    }
+                });
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            heights[0] <= 36.0,
+            "empty top bubble height {} exceeded 36dp (viewport stretch regression)",
+            heights[0]
+        );
+        assert!(
+            heights[1] <= 36.0,
+            "single-line bubble height {} exceeded 36dp (interact_size blank band regression)",
+            heights[1]
+        );
+        assert!(
+            heights[2] <= 58.0,
+            "group single-line bubble height {} exceeded 58dp",
+            heights[2]
+        );
+    }
 }

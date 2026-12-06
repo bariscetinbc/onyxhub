@@ -2,6 +2,14 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.5.4
+
+### Message Bubble Spacing Fix
+- **Compact Mobile & Short-Chat Bubbles**: Fixed blank vertical space under text inside single-line bubbles (caused by mobile touch-target row height inflating inline timestamp rows) and fixed right-aligned timestamp footers stretching into remaining viewport height on short chats, plus tightened compact header rows inside media, voice, and link-preview bubbles.
+- **In-Place Android Update**: Signed with the permanent OnyxHub release key so updating from `v2.5.3` to `v2.5.4` installs directly in place without uninstalling OnyxHub.
+
+---
+
 ## v2.5.3
 
 ### Android In-Place Updates & Battery-Optimization Reliability
