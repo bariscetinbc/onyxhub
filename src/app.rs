@@ -43,14 +43,21 @@ pub type SenderDisplayCache = (
     (u64, usize, usize, usize, bool),
     Arc<HashMap<u64, (String, egui::Color32)>>,
 );
-pub type MessageReceiptInfo = (
-    DeliveryStatus,
-    Option<usize>,
-    Vec<(String, Option<String>)>,
-    Vec<(String, Option<String>)>,
-    String,
-    String,
-);
+#[derive(Clone, Debug)]
+pub struct MessageReceiptInfo {
+    pub status: DeliveryStatus,
+    pub is_group: bool,
+    pub is_voice: bool,
+    pub expected_others: Option<usize>,
+    pub played_rows: Vec<(String, Option<String>, Option<String>)>,
+    pub read_rows: Vec<(String, Option<String>, Option<String>)>,
+    pub delivered_rows: Vec<(String, Option<String>, Option<String>)>,
+    pub direct_delivered_time: Option<String>,
+    pub direct_read_time: Option<String>,
+    pub direct_played_time: Option<String>,
+    pub preview: String,
+    pub timestamp: String,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct AccountForm {
@@ -194,7 +201,7 @@ pub fn preview_image_path_for_media(path: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
-pub type PendingReceipt = (Option<String>, Option<String>, DeliveryStatus);
+pub type PendingReceipt = (Option<String>, Option<String>, DeliveryStatus, i64);
 
 pub struct ObsidianApp {
     pub settings: AppSettings,
@@ -355,6 +362,9 @@ pub struct ObsidianApp {
     pub group_edit_name_input: String,
     pub group_edit_desc_input: String,
     pub group_add_member_input: String,
+    pub requested_group_names: HashSet<(u64, String)>,
+    pub server_read_receipts: HashMap<u64, bool>,
+    pub server_read_receipt_sync_sent: HashSet<u64>,
     pub translate_rx: Option<MsgAsyncTextRx>,
     pub transcribe_rx: Option<MsgAsyncTextRx>,
 
@@ -756,6 +766,9 @@ impl ObsidianApp {
             group_edit_name_input: String::new(),
             group_edit_desc_input: String::new(),
             group_add_member_input: String::new(),
+            requested_group_names: HashSet::new(),
+            server_read_receipts: HashMap::new(),
+            server_read_receipt_sync_sent: HashSet::new(),
             translate_rx: None,
             transcribe_rx: None,
 
@@ -1116,18 +1129,6 @@ impl ObsidianApp {
         }
     }
 
-    pub fn open_whatsapp_app(&self) {
-        #[cfg(target_os = "android")]
-        {
-            crate::android_bridge::start_pairing_keepalive();
-            let _ = crate::android_bridge::open_whatsapp_directly();
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = self.teams.open_in_system_browser("https://wa.me/");
-        }
-    }
-
     pub fn copy_and_open_whatsapp(&self, code: &str) {
         #[cfg(target_os = "android")]
         {
@@ -1273,14 +1274,6 @@ impl ObsidianApp {
         self.log(
             "INFO",
             format!("Reloaded embedded web app for account #{account_id}."),
-        );
-    }
-
-    pub fn stop_teams(&mut self, account_id: u64) {
-        self.teams.stop(account_id);
-        self.log(
-            "INFO",
-            format!("Closed embedded web app session for account #{account_id}."),
         );
     }
 
@@ -1668,11 +1661,15 @@ impl ObsidianApp {
                                         chat.alt_jid = Some(lid.clone());
                                     }
                                 }
-                                if let Some(dname) = &display_name {
+                                if let Some(dname) = display_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
                                     let looks_raw = chat.name.starts_with('+')
                                         || chat.name.chars().all(|c| c.is_ascii_digit());
                                     if chat.is_group || looks_raw {
-                                        chat.name = dname.clone();
+                                        chat.name = dname.to_owned();
                                         chat.initials = make_initials(dname);
                                     }
                                 }
@@ -1938,6 +1935,7 @@ impl ObsidianApp {
                     actor_alt_jid,
                     wa_ids,
                     status,
+                    timestamp_secs,
                 } => {
                     let mut matched_ids: HashSet<String> = HashSet::new();
                     let mut need_group_meta: Option<String> = None;
@@ -1987,10 +1985,16 @@ impl ObsidianApp {
                                         actor_alt_jid.as_deref(),
                                         &acc.lid_pn_map,
                                         status,
+                                        timestamp_secs,
                                     ) {
                                         self.dirty = true;
                                     }
-                                    if !is_group && status == DeliveryStatus::Read {
+                                    if !is_group
+                                        && matches!(
+                                            status,
+                                            DeliveryStatus::Read | DeliveryStatus::Played
+                                        )
+                                    {
                                         max_read_ts =
                                             Some(max_read_ts.map_or(m.timestamp_secs, |t| {
                                                 t.max(m.timestamp_secs)
@@ -2003,7 +2007,7 @@ impl ObsidianApp {
                                 need_group_meta = chat.wa_jid.clone();
                             }
                             // In 1-on-1 chats, reading a message means all earlier outgoing
-                            // messages in that chat have also been read.
+                            // messages in that chat have also been read (never Played).
                             if let Some(read_ts) = max_read_ts {
                                 if !is_group {
                                     for m in chat.messages.iter_mut().rev() {
@@ -2019,6 +2023,14 @@ impl ObsidianApp {
                                                 break;
                                             }
                                             m.status = next;
+                                            if timestamp_secs > 0 {
+                                                if m.direct_read_at.is_none() {
+                                                    m.direct_read_at = Some(timestamp_secs);
+                                                }
+                                                if m.direct_delivered_at.is_none() {
+                                                    m.direct_delivered_at = Some(timestamp_secs);
+                                                }
+                                            }
                                             self.dirty = true;
                                         }
                                     }
@@ -2051,7 +2063,12 @@ impl ObsidianApp {
                             self.pending_receipts
                                 .entry((account_id, wid))
                                 .or_default()
-                                .push((actor_jid.clone(), actor_alt_jid.clone(), status));
+                                .push((
+                                    actor_jid.clone(),
+                                    actor_alt_jid.clone(),
+                                    status,
+                                    timestamp_secs,
+                                ));
                         }
                     }
                 }
@@ -2063,36 +2080,37 @@ impl ObsidianApp {
                     error,
                 } => {
                     if ok {
-                        if let Some(real_wa_id) = wa_id {
-                            let buffered = self
-                                .pending_receipts
-                                .remove(&(account_id, real_wa_id.clone()));
-                            let my_digits = self.account_own_digits(account_id);
-                            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id)
-                            {
-                                'outer: for chat in &mut acc.chats {
-                                    let is_group = chat.is_group;
-                                    let expected_others = group_expected_others(chat);
-                                    for m in chat.messages.iter_mut().rev() {
-                                        if m.id == local_msg_id {
-                                            m.wa_id = Some(real_wa_id);
-                                            if let Some(list) = buffered {
-                                                for (aj, aa, st) in list {
-                                                    apply_receipt_to_message(
-                                                        m,
-                                                        is_group,
-                                                        expected_others,
-                                                        &my_digits,
-                                                        aj.as_deref(),
-                                                        aa.as_deref(),
-                                                        &acc.lid_pn_map,
-                                                        st,
-                                                    );
-                                                }
-                                            }
-                                            self.dirty = true;
-                                            break 'outer;
+                        let buffered = wa_id.as_ref().and_then(|wid| {
+                            self.pending_receipts.remove(&(account_id, wid.clone()))
+                        });
+                        let my_digits = self.account_own_digits(account_id);
+                        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                            'outer: for chat in &mut acc.chats {
+                                let is_group = chat.is_group;
+                                let expected_others = group_expected_others(chat);
+                                for m in chat.messages.iter_mut().rev() {
+                                    if m.id == local_msg_id {
+                                        if let Some(ref real_wa_id) = wa_id {
+                                            m.wa_id = Some(real_wa_id.clone());
                                         }
+                                        m.status = m.status.advance(DeliveryStatus::Sent);
+                                        if let Some(list) = buffered {
+                                            for (aj, aa, st, ts) in list {
+                                                apply_receipt_to_message(
+                                                    m,
+                                                    is_group,
+                                                    expected_others,
+                                                    &my_digits,
+                                                    aj.as_deref(),
+                                                    aa.as_deref(),
+                                                    &acc.lid_pn_map,
+                                                    st,
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                        self.dirty = true;
+                                        break 'outer;
                                     }
                                 }
                             }
@@ -2239,6 +2257,13 @@ impl ObsidianApp {
                                 translated_body: None,
                                 delivered_by: Vec::new(),
                                 read_by: Vec::new(),
+                                played_by: Vec::new(),
+                                delivered_at: HashMap::new(),
+                                read_at: HashMap::new(),
+                                played_at: HashMap::new(),
+                                direct_delivered_at: None,
+                                direct_read_at: None,
+                                direct_played_at: None,
                                 reactions: vec![],
                             });
                             chat.last_timestamp_secs = now_secs;
@@ -2343,6 +2368,7 @@ impl ObsidianApp {
                                     custom_wallpaper_path: None,
                                     disappearing_secs: 0,
                                     notify_sound: None,
+                                    read_receipt_mode: crate::model::ReadReceiptMode::Default,
                                     unread_count: 0,
                                     typing_text: None,
                                     avatar_seed: hash_seed(&group_jid),
@@ -2416,6 +2442,24 @@ impl ObsidianApp {
                         }
                     }
                     self.push_toast("Group Updated", message, "Groups");
+                }
+                LiveEvent::ServerReadReceiptsState {
+                    account_id,
+                    enabled,
+                } => {
+                    self.server_read_receipts.insert(account_id, enabled);
+                    if !enabled
+                        && self.settings.keep_receiving_read_receipts
+                        && self.any_chat_hiding_read_receipts()
+                        && self.server_read_receipt_sync_sent.insert(account_id)
+                    {
+                        if let Some(live) = &self.live {
+                            live.send(LiveCommand::SyncServerReadReceipts {
+                                account_id,
+                                ensure_enabled: true,
+                            });
+                        }
+                    }
                 }
                 LiveEvent::Log { level, message } => {
                     self.log(level, message);
@@ -2617,6 +2661,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
+                        played_by: lm.played_by,
+                        delivered_at: lm.delivered_at,
+                        read_at: lm.read_at,
+                        played_at: lm.played_at,
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: lm.reactions,
                     });
                 }
@@ -2705,6 +2756,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
+                        played_by: lm.played_by,
+                        delivered_at: lm.delivered_at,
+                        read_at: lm.read_at,
+                        played_at: lm.played_at,
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: lm.reactions,
                     });
                 }
@@ -2754,6 +2812,7 @@ impl ObsidianApp {
                     custom_wallpaper_path: None,
                     disappearing_secs: 0,
                     notify_sound: None,
+                    read_receipt_mode: crate::model::ReadReceiptMode::Default,
                     unread_count: item.unread_count,
                     typing_text: None,
                     avatar_seed: seed,
@@ -2808,6 +2867,7 @@ impl ObsidianApp {
         let mut notify_info: Option<(u64, u64, String, String, String, String)> = None;
         let mut away_reply_target: Option<(u64, u64, String)> = None;
         let mut open_chat_mark_read: Option<(String, String, Option<String>)> = None;
+        let mut fetch_group_name_target: Option<(String, Option<String>)> = None;
         let mut play_open_chat_chime = false;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
@@ -2865,9 +2925,9 @@ impl ObsidianApp {
                             Some(chat_jid.as_str()),
                             alt_jid.as_deref(),
                         )
-                        .unwrap_or_else(|| chat_name.clone())
+                        .unwrap_or(chat_name)
                     } else {
-                        chat_name.clone()
+                        chat_name
                     };
                     let initials = make_initials(&resolved_name);
                     let seed = hash_seed(&chat_jid);
@@ -2907,6 +2967,7 @@ impl ObsidianApp {
                             custom_wallpaper_path: None,
                             disappearing_secs: 0,
                             notify_sound: None,
+                            read_receipt_mode: crate::model::ReadReceiptMode::Default,
                             unread_count: 0,
                             typing_text: None,
                             avatar_seed: seed,
@@ -2965,8 +3026,9 @@ impl ObsidianApp {
                         && (lm.timestamp_secs - m.timestamp_secs).abs() <= 120
                 }) {
                     local_dup.wa_id = Some(lm.wa_id);
+                    local_dup.status = local_dup.status.advance(DeliveryStatus::Sent);
                     if let Some(list) = buffered_receipts {
-                        for (aj, aa, st) in list {
+                        for (aj, aa, st, ts) in list {
                             apply_receipt_to_message(
                                 local_dup,
                                 is_group_chat,
@@ -2976,6 +3038,7 @@ impl ObsidianApp {
                                 aa.as_deref(),
                                 &acc.lid_pn_map,
                                 st,
+                                ts,
                             );
                         }
                     }
@@ -3003,8 +3066,14 @@ impl ObsidianApp {
             let is_recent_msg = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 300;
             play_open_chat_chime =
                 !lm.outgoing && is_open_chat && !from_journal_replay && is_recent_msg && !acc_muted && !chat.muted;
+            if is_group_chat && looks_like_raw_number(&chat.name) && is_live_connected {
+                fetch_group_name_target = Some((chat_jid.clone(), alt_jid.clone()));
+            }
             if !lm.outgoing && is_open_chat && !from_journal_replay {
-                if send_read_receipts && is_live_connected && !lm.wa_id.is_empty() {
+                if chat.read_receipt_mode.should_send(send_read_receipts)
+                    && is_live_connected
+                    && !lm.wa_id.is_empty()
+                {
                     if let Some(cjid) = chat.wa_jid.clone() {
                         let sender_j = if is_group_chat {
                             lm.sender_jid.clone()
@@ -3017,10 +3086,21 @@ impl ObsidianApp {
             } else if !lm.outgoing && !is_open_chat {
                 chat.unread_count += 1;
                 if !from_journal_replay && is_recent_msg && !acc_muted && !chat.muted {
+                    let display_chat = chat.display_name();
+                    let notif_sender = if is_group_chat {
+                        let group_label = if looks_like_raw_number(display_chat) {
+                            "Group"
+                        } else {
+                            display_chat
+                        };
+                        format!("{resolved_sender} · {group_label}")
+                    } else {
+                        display_chat.to_owned()
+                    };
                     notify_info = Some((
                         account_id,
                         chat.id,
-                        chat.name.clone(),
+                        notif_sender,
                         preview_text,
                         acc_name,
                         lm.wa_id.clone(),
@@ -3113,10 +3193,17 @@ impl ObsidianApp {
                 translated_body: None,
                 delivered_by: lm.delivered_by,
                 read_by: lm.read_by,
+                played_by: lm.played_by,
+                delivered_at: lm.delivered_at,
+                read_at: lm.read_at,
+                played_at: lm.played_at,
+                direct_delivered_at: None,
+                direct_read_at: None,
+                direct_played_at: None,
                 reactions: lm.reactions,
             };
             if let Some(list) = buffered_receipts {
-                for (aj, aa, st) in list {
+                for (aj, aa, st, ts) in list {
                     apply_receipt_to_message(
                         &mut new_msg,
                         is_group_chat,
@@ -3126,6 +3213,7 @@ impl ObsidianApp {
                         aa.as_deref(),
                         &acc.lid_pn_map,
                         st,
+                        ts,
                     );
                 }
             }
@@ -3159,6 +3247,18 @@ impl ObsidianApp {
                     wa_ids: vec![wa_id],
                     sender_jid,
                 });
+            }
+        }
+        if let Some((gjid, galt)) = fetch_group_name_target {
+            if self.requested_group_names.insert((account_id, gjid.clone())) {
+                if let Some(live) = &self.live {
+                    live.send(LiveCommand::FetchContactDetails {
+                        account_id,
+                        jid: gjid,
+                        alt_jid: galt,
+                        is_group: true,
+                    });
+                }
             }
         }
         if let Some((acc_id, cid, title, body, acc_name, wa_id)) = notify_info {
@@ -3678,16 +3778,6 @@ impl ObsidianApp {
             account_id,
             chat_id,
         );
-        if let Some(hub) = &self.notif_hub {
-            hub.notify(
-                title.clone(),
-                body.clone(),
-                Some((account_id, chat_id)),
-                placeholder,
-            );
-        } else {
-            send_os_notification(title.clone(), body.clone());
-        }
         #[cfg(target_os = "android")]
         {
             let chat_jid = self
@@ -3700,6 +3790,11 @@ impl ObsidianApp {
             crate::android_bridge::android_notify_chat_message(
                 account_id, chat_id, chat_jid, &title, &body,
             );
+        }
+        if let Some(hub) = &self.notif_hub {
+            hub.notify(title, body, Some((account_id, chat_id)), placeholder);
+        } else {
+            send_os_notification(title, body);
         }
         if self.settings.notification_sound {
             let tone = self
@@ -3767,6 +3862,11 @@ impl ObsidianApp {
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
                 target_jid = chat.wa_jid.clone();
+                let status = if is_live && target_jid.is_some() && self.live.is_some() {
+                    DeliveryStatus::Pending
+                } else {
+                    DeliveryStatus::Sent
+                };
                 if clear_unread {
                     chat.unread_count = 0;
                 }
@@ -3780,7 +3880,7 @@ impl ObsidianApp {
                     timestamp: time.clone(),
                     date_header: None,
                     body: text.clone(),
-                    status: DeliveryStatus::Sent,
+                    status,
                     edited: false,
                     starred: false,
                     reply_to: None,
@@ -3796,6 +3896,13 @@ impl ObsidianApp {
                     translated_body: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
+                    played_by: Vec::new(),
+                    delivered_at: HashMap::new(),
+                    read_at: HashMap::new(),
+                    played_at: HashMap::new(),
+                    direct_delivered_at: None,
+                    direct_read_at: None,
+                    direct_played_at: None,
                     reactions: vec![],
                 });
                 chat.last_timestamp_secs = now_secs;
@@ -4443,10 +4550,6 @@ impl ObsidianApp {
         }
     }
 
-    pub fn toggle_chat_folder(&mut self, chat_id: u64, folder: &str) {
-        self.toggle_chat_folder_for_account(self.active_account_id, chat_id, folder);
-    }
-
     pub fn toggle_chat_folder_for_account(&mut self, account_id: u64, chat_id: u64, folder: &str) {
         if let Some(chat) = self
             .accounts
@@ -4713,6 +4816,11 @@ impl ObsidianApp {
             } else {
                 None
             };
+            let send_status = if live_target.is_some() {
+                DeliveryStatus::Pending
+            } else {
+                DeliveryStatus::Sent
+            };
             chat.messages.push(Message {
                 id: msg_id,
                 wa_id: None,
@@ -4723,7 +4831,7 @@ impl ObsidianApp {
                 timestamp: time.clone(),
                 date_header: None,
                 body: caption.clone(),
-                status: DeliveryStatus::Sent,
+                status: send_status,
                 edited: false,
                 starred: false,
                 reply_to: reply.clone(),
@@ -4747,6 +4855,13 @@ impl ObsidianApp {
                 translated_body: None,
                 delivered_by: Vec::new(),
                 read_by: Vec::new(),
+                played_by: Vec::new(),
+                delivered_at: HashMap::new(),
+                read_at: HashMap::new(),
+                played_at: HashMap::new(),
+                direct_delivered_at: None,
+                direct_read_at: None,
+                direct_played_at: None,
                 reactions: vec![],
             });
             chat.last_timestamp_secs = now_secs;
@@ -5071,6 +5186,11 @@ impl ObsidianApp {
         let now_secs = chrono::Utc::now().timestamp();
         let time = now_hhmm();
         let saved_path = path.to_string_lossy().to_string();
+        let send_status = if is_live && target_jid.is_some() && self.live.is_some() {
+            DeliveryStatus::Pending
+        } else {
+            DeliveryStatus::Sent
+        };
         if let Some(acc) = self.active_account_mut() {
             if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
                 chat.messages.push(Message {
@@ -5083,7 +5203,7 @@ impl ObsidianApp {
                     timestamp: time.clone(),
                     date_header: None,
                     body: String::new(),
-                    status: DeliveryStatus::Sent,
+                    status: send_status,
                     edited: false,
                     starred: false,
                     reply_to: None,
@@ -5102,6 +5222,13 @@ impl ObsidianApp {
                     translated_body: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
+                    played_by: Vec::new(),
+                    delivered_at: HashMap::new(),
+                    read_at: HashMap::new(),
+                    played_at: HashMap::new(),
+                    direct_delivered_at: None,
+                    direct_read_at: None,
+                    direct_played_at: None,
                     reactions: vec![],
                 });
                 chat.last_timestamp_secs = now_secs;
@@ -5203,6 +5330,11 @@ impl ObsidianApp {
                     if is_live_connected {
                         live_target = chat.wa_jid.clone();
                     }
+                    let send_status = if live_target.is_some() {
+                        DeliveryStatus::Pending
+                    } else {
+                        DeliveryStatus::Sent
+                    };
                     let now_secs = chrono::Utc::now().timestamp();
                     chat.messages.push(Message {
                         id: msg_id,
@@ -5214,7 +5346,7 @@ impl ObsidianApp {
                         timestamp: time.clone(),
                         date_header: None,
                         body: String::new(),
-                        status: DeliveryStatus::Sent,
+                        status: send_status,
                         edited: false,
                         starred: false,
                         reply_to: reply.clone(),
@@ -5230,6 +5362,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                     chat.last_timestamp_secs = now_secs;
@@ -5685,9 +5824,8 @@ impl ObsidianApp {
                     chat_jid,
                     already_sent_headless,
                 } => {
-                    let send_receipts = !already_sent_headless
-                        && self.settings.send_read_receipts
-                        && self.link_status(account_id).is_connected();
+                    let can_live = !already_sent_headless && self.link_status(account_id).is_connected();
+                    let global_read = self.settings.send_read_receipts;
                     let mut mark_batches: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let Some(c) = acc.chats.iter_mut().find(|c| {
@@ -5695,7 +5833,7 @@ impl ObsidianApp {
                                 || (!chat_jid.is_empty()
                                     && chat_matches_jid(c, &chat_jid, None, &acc.lid_pn_map))
                         }) {
-                            if send_receipts {
+                            if can_live && c.read_receipt_mode.should_send(global_read) {
                                 if let Some(jid) = c.wa_jid.clone() {
                                     let mut by_sender: HashMap<Option<String>, Vec<String>> =
                                         HashMap::new();
@@ -6023,8 +6161,15 @@ impl ObsidianApp {
         let msg = chat.messages.iter().find(|m| m.id == msg_id)?;
         let my_digits = self.account_own_digits(acc.id);
         let expected_others = group_expected_others(chat);
+        let is_voice = msg.voice_note.is_some();
 
-        let resolve_list = |jids: &[String]| -> Vec<(String, Option<String>)> {
+        let lookup_ts = |map: &HashMap<String, i64>, canon: &str, raw: &str| -> Option<String> {
+            map.get(canon)
+                .or_else(|| map.get(raw))
+                .and_then(|&ts| (ts > 0).then(|| format_receipt_time(ts)))
+        };
+
+        let resolve_rows = |jids: &[String], ts_map: &HashMap<String, i64>| {
             let mut out = Vec::new();
             let mut seen = HashSet::new();
             for j in jids {
@@ -6035,26 +6180,54 @@ impl ObsidianApp {
                 let (name, sub, is_you) =
                     resolve_member_display(acc, &my_digits, &canon, None, None, None);
                 if !is_you {
-                    out.push((name, sub));
+                    let t = lookup_ts(ts_map, &canon, j);
+                    out.push((name, sub, t));
                 }
             }
             out.sort_by_key(|a| a.0.to_lowercase());
             out
         };
 
-        let read_names = resolve_list(&msg.read_by);
-        let read_set: HashSet<String> = msg
-            .read_by
-            .iter()
-            .map(|j| canonical_actor_key(j, None, &acc.lid_pn_map))
-            .collect();
-        let delivered_only: Vec<String> = msg
-            .delivered_by
-            .iter()
-            .filter(|j| !read_set.contains(&canonical_actor_key(j, None, &acc.lid_pn_map)))
-            .cloned()
-            .collect();
-        let delivered_names = resolve_list(&delivered_only);
+        let (played_rows, read_rows, delivered_rows) = if chat.is_group {
+            let played_set: HashSet<String> = msg
+                .played_by
+                .iter()
+                .map(|j| canonical_actor_key(j, None, &acc.lid_pn_map))
+                .collect();
+            let played_r = if is_voice {
+                resolve_rows(&msg.played_by, &msg.played_at)
+            } else {
+                Vec::new()
+            };
+            let read_only: Vec<String> = if is_voice {
+                msg.read_by
+                    .iter()
+                    .filter(|j| !played_set.contains(&canonical_actor_key(j, None, &acc.lid_pn_map)))
+                    .cloned()
+                    .collect()
+            } else {
+                msg.read_by.clone()
+            };
+            let read_r = resolve_rows(&read_only, &msg.read_at);
+            let read_set: HashSet<String> = msg
+                .read_by
+                .iter()
+                .map(|j| canonical_actor_key(j, None, &acc.lid_pn_map))
+                .collect();
+            let delivered_only: Vec<String> = msg
+                .delivered_by
+                .iter()
+                .filter(|j| {
+                    let c = canonical_actor_key(j, None, &acc.lid_pn_map);
+                    !read_set.contains(&c) && !played_set.contains(&c)
+                })
+                .cloned()
+                .collect();
+            let deliv_r = resolve_rows(&delivered_only, &msg.delivered_at);
+            (played_r, read_r, deliv_r)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         let preview = if !msg.body.trim().is_empty() {
             msg.body.clone()
@@ -6062,19 +6235,113 @@ impl ObsidianApp {
             cap.clone()
         } else if let Some(att) = &msg.attachment {
             format!("File: {}", att.filename)
-        } else if msg.voice_note.is_some() {
+        } else if is_voice {
             "Voice message".to_owned()
         } else {
             "Message".to_owned()
         };
-        Some((
-            msg.status,
+        Some(MessageReceiptInfo {
+            status: msg.status,
+            is_group: chat.is_group,
+            is_voice,
             expected_others,
-            read_names,
-            delivered_names,
+            played_rows,
+            read_rows,
+            delivered_rows,
+            direct_delivered_time: msg.direct_delivered_at.map(format_receipt_time),
+            direct_read_time: msg.direct_read_at.map(format_receipt_time),
+            direct_played_time: msg.direct_played_at.map(format_receipt_time),
             preview,
-            msg.timestamp.clone(),
-        ))
+            timestamp: msg.timestamp.clone(),
+        })
+    }
+
+    pub fn set_chat_read_receipt_mode(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        mode: crate::model::ReadReceiptMode,
+    ) {
+        let mut updated_name = None;
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            if let Some(c) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                if c.read_receipt_mode != mode {
+                    c.read_receipt_mode = mode;
+                    self.dirty = true;
+                }
+                updated_name = Some(c.display_name().to_owned());
+            }
+        }
+        if let Some(name) = updated_name {
+            let desc = match mode {
+                crate::model::ReadReceiptMode::AlwaysSend => {
+                    format!("Blue ticks always sent to {name}.")
+                }
+                crate::model::ReadReceiptMode::NeverSend => {
+                    format!("Gray ticks only (no blue ticks sent to {name}).")
+                }
+                crate::model::ReadReceiptMode::Default => {
+                    format!("Using global read receipt setting for {name}.")
+                }
+            };
+            self.push_toast("Read Ticks Updated", desc, "Privacy");
+        }
+        if mode == crate::model::ReadReceiptMode::NeverSend
+            && self.settings.keep_receiving_read_receipts
+            && self.server_read_receipts.get(&account_id) == Some(&false)
+        {
+            if let Some(live) = &self.live {
+                live.send(LiveCommand::SyncServerReadReceipts {
+                    account_id,
+                    ensure_enabled: true,
+                });
+            }
+        }
+    }
+
+    pub fn any_chat_hiding_read_receipts(&self) -> bool {
+        !self.settings.send_read_receipts
+            || self.accounts.iter().any(|a| {
+                a.chats
+                    .iter()
+                    .any(|c| c.read_receipt_mode == crate::model::ReadReceiptMode::NeverSend)
+            })
+    }
+
+    pub fn ensure_server_read_receipts_for_connected_accounts(&mut self) {
+        let connected_ids: Vec<u64> = self
+            .accounts
+            .iter()
+            .filter(|a| self.link_status(a.id).is_connected())
+            .map(|a| a.id)
+            .collect();
+        if let Some(live) = &self.live {
+            for account_id in connected_ids {
+                live.send(LiveCommand::SyncServerReadReceipts {
+                    account_id,
+                    ensure_enabled: true,
+                });
+            }
+        }
+    }
+
+    pub fn set_all_chats_read_receipt_mode(&mut self, hide_all: bool) {
+        self.settings.send_read_receipts = !hide_all;
+        for acc in &mut self.accounts {
+            for c in &mut acc.chats {
+                c.read_receipt_mode = crate::model::ReadReceiptMode::Default;
+            }
+        }
+        self.dirty = true;
+        if hide_all && self.settings.keep_receiving_read_receipts {
+            self.ensure_server_read_receipts_for_connected_accounts();
+        }
+        let msg = if hide_all {
+            "Everyone now sees gray ticks when you read here; you still see double colored ticks when they read yours."
+        } else {
+            "Default blue read ticks restored for all chats."
+        };
+        self.push_toast("Read Ticks Updated", msg, "Privacy");
     }
 
     pub fn resolve_group_participants(&self, chat: &Chat) -> Vec<(String, Option<String>, bool)> {
@@ -6383,7 +6650,7 @@ impl ObsidianApp {
         let mut unread_divider: Option<(u64, u64, usize)> = None;
         let account_id = self.active_account_id;
         let is_connected = self.link_status(account_id).is_connected();
-        let send_receipts = self.settings.send_read_receipts && is_connected;
+        let global_read = self.settings.send_read_receipts;
 
         if let Some(acc) = self.active_account_mut() {
             if acc.active_chat_id != Some(chat_id) {
@@ -6403,7 +6670,7 @@ impl ObsidianApp {
                         details_req = Some((account_id, jid, chat.alt_jid.clone(), chat.is_group));
                     }
                 }
-                if chat.unread_count > 0 && send_receipts {
+                if chat.unread_count > 0 && is_connected && chat.read_receipt_mode.should_send(global_read) {
                     if let Some(jid) = chat.wa_jid.clone() {
                         let mut by_sender: HashMap<Option<String>, Vec<String>> = HashMap::new();
                         for m in chat
@@ -6591,6 +6858,7 @@ impl ObsidianApp {
                             custom_wallpaper_path: None,
                             disappearing_secs: 0,
                             notify_sound: Some(NotificationTone::Silent),
+                            read_receipt_mode: crate::model::ReadReceiptMode::Default,
                             unread_count: 0,
                             typing_text: None,
                             avatar_seed: (new_chat_id % 7) as u32,
@@ -6805,8 +7073,13 @@ impl ObsidianApp {
         let time = now_hhmm();
         let account_id = self.active_account_id;
         let is_live = self.link_status(account_id).is_connected();
+        let has_live_mgr = self.live.is_some();
         let my_digits = self.account_own_digits(account_id);
-        let status = DeliveryStatus::Sent;
+        let base_status = if is_live && has_live_mgr {
+            DeliveryStatus::Pending
+        } else {
+            DeliveryStatus::Sent
+        };
 
         let mut live_send_target: Option<(String, String, Option<QuotedReply>)> = None;
         let mut live_edit_target: Option<(String, String, String)> = None;
@@ -6861,6 +7134,11 @@ impl ObsidianApp {
                 }
 
                 let now_secs = chrono::Utc::now().timestamp();
+                let send_status = if chat.wa_jid.is_some() {
+                    base_status
+                } else {
+                    DeliveryStatus::Sent
+                };
                 chat.messages.push(Message {
                     id: msg_id,
                     wa_id: None,
@@ -6871,7 +7149,7 @@ impl ObsidianApp {
                     timestamp: time.clone(),
                     date_header: None,
                     body: text,
-                    status,
+                    status: send_status,
                     edited: false,
                     starred: false,
                     reply_to: reply,
@@ -6887,6 +7165,13 @@ impl ObsidianApp {
                     translated_body: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
+                    played_by: Vec::new(),
+                    delivered_at: HashMap::new(),
+                    read_at: HashMap::new(),
+                    played_at: HashMap::new(),
+                    direct_delivered_at: None,
+                    direct_read_at: None,
+                    direct_played_at: None,
                     reactions: vec![],
                 });
                 chat.last_timestamp_secs = now_secs;
@@ -7174,6 +7459,12 @@ impl ObsidianApp {
             return;
         };
 
+        let send_status = if is_live && target_jid.is_some() && self.live.is_some() {
+            DeliveryStatus::Pending
+        } else {
+            DeliveryStatus::Sent
+        };
+
         if let Some(p) = media_path.as_deref().filter(|p| {
             !p.is_empty() && !p.contains("_thumb_") && std::path::Path::new(p).is_file()
         }) {
@@ -7200,8 +7491,8 @@ impl ObsidianApp {
                             timestamp_secs: now_secs,
                             timestamp: time.clone(),
                             date_header: None,
-                            body: body.clone(),
-                            status: DeliveryStatus::Sent,
+                            body,
+                            status: send_status,
                             edited: false,
                             starred: false,
                             reply_to: None,
@@ -7222,6 +7513,13 @@ impl ObsidianApp {
                             translated_body: None,
                             delivered_by: Vec::new(),
                             read_by: Vec::new(),
+                            played_by: Vec::new(),
+                            delivered_at: HashMap::new(),
+                            read_at: HashMap::new(),
+                            played_at: HashMap::new(),
+                            direct_delivered_at: None,
+                            direct_read_at: None,
+                            direct_played_at: None,
                             reactions: vec![],
                         });
                         chat.last_timestamp_secs = now_secs;
@@ -7285,7 +7583,7 @@ impl ObsidianApp {
                     timestamp: time.clone(),
                     date_header: None,
                     body: forward_text.clone(),
-                    status: DeliveryStatus::Sent,
+                    status: send_status,
                     edited: false,
                     starred: false,
                     reply_to: None,
@@ -7301,6 +7599,13 @@ impl ObsidianApp {
                     translated_body: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
+                    played_by: Vec::new(),
+                    delivered_at: HashMap::new(),
+                    read_at: HashMap::new(),
+                    played_at: HashMap::new(),
+                    direct_delivered_at: None,
+                    direct_read_at: None,
+                    direct_played_at: None,
                     reactions: vec![],
                 });
                 chat.last_timestamp_secs = now_secs;
@@ -7558,6 +7863,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                     existing.last_timestamp_secs = now_secs;
@@ -7593,6 +7905,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                 }
@@ -7640,6 +7959,7 @@ impl ObsidianApp {
                         custom_wallpaper_path: None,
                         disappearing_secs: 0,
                         notify_sound: None,
+                        read_receipt_mode: crate::model::ReadReceiptMode::Default,
                         unread_count: 0,
                         typing_text: None,
                         avatar_seed: (chat_id % 7) as u32,
@@ -7983,6 +8303,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                     chat.last_timestamp_secs = now_secs;
@@ -8095,12 +8422,18 @@ impl ObsidianApp {
         let time = now_hhmm();
         let acc_id = self.active_account_id;
         let is_live = self.link_status(acc_id).is_connected();
+        let has_live_mgr = self.live.is_some();
         let mut target_jid: Option<String> = None;
 
         if let Some(acc) = self.active_account_mut() {
             if let Some(cid) = acc.active_chat_id {
                 if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == cid) {
                     target_jid = chat.wa_jid.clone();
+                    let loc_status = if is_live && has_live_mgr && target_jid.is_some() {
+                        DeliveryStatus::Pending
+                    } else {
+                        DeliveryStatus::Sent
+                    };
                     chat.messages.push(Message {
                         id: msg_id,
                         wa_id: None,
@@ -8111,7 +8444,7 @@ impl ObsidianApp {
                         timestamp: time.clone(),
                         date_header: None,
                         body: String::new(),
-                        status: DeliveryStatus::Sent,
+                        status: loc_status,
                         edited: false,
                         starred: false,
                         reply_to: None,
@@ -8132,6 +8465,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                     chat.last_timestamp_secs = now_secs;
@@ -8178,11 +8518,17 @@ impl ObsidianApp {
         let time = now_hhmm();
         let acc_id = self.active_account_id;
         let is_live = self.link_status(acc_id).is_connected();
+        let has_live_mgr = self.live.is_some();
         let mut target_jid: Option<String> = None;
         if let Some(acc) = self.active_account_mut() {
             if let Some(cid) = acc.active_chat_id {
                 if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == cid) {
                     target_jid = chat.wa_jid.clone();
+                    let stk_status = if is_live && has_live_mgr && target_jid.is_some() {
+                        DeliveryStatus::Pending
+                    } else {
+                        DeliveryStatus::Sent
+                    };
                     chat.messages.push(Message {
                         id: msg_id,
                         wa_id: None,
@@ -8193,7 +8539,7 @@ impl ObsidianApp {
                         timestamp: time.clone(),
                         date_header: None,
                         body: String::new(),
-                        status: DeliveryStatus::Sent,
+                        status: stk_status,
                         edited: false,
                         starred: false,
                         reply_to: None,
@@ -8209,6 +8555,13 @@ impl ObsidianApp {
                         translated_body: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
+                        direct_delivered_at: None,
+                        direct_read_at: None,
+                        direct_played_at: None,
                         reactions: vec![],
                     });
                     chat.last_timestamp_secs = now_secs;
@@ -8537,6 +8890,30 @@ fn merge_duplicate_chats(acc: &mut Account) {
                     }
                 }
                 primary.unread_count = primary.unread_count.max(dup.unread_count);
+                primary.pinned |= dup.pinned;
+                primary.muted |= dup.muted;
+                if primary.muted_until_secs.is_none() {
+                    primary.muted_until_secs = dup.muted_until_secs;
+                }
+                primary.favorite |= dup.favorite;
+                if primary.read_receipt_mode == crate::model::ReadReceiptMode::Default {
+                    primary.read_receipt_mode = dup.read_receipt_mode;
+                }
+                if primary.notify_sound.is_none() {
+                    primary.notify_sound = dup.notify_sound;
+                }
+                if primary.notes.trim().is_empty() && !dup.notes.trim().is_empty() {
+                    primary.notes = dup.notes;
+                }
+                for f in dup.folders {
+                    if !primary.folders.contains(&f) {
+                        primary.folders.push(f);
+                    }
+                }
+                if looks_like_raw_number(&primary.name) && !looks_like_raw_number(&dup.name) {
+                    primary.name = dup.name;
+                    primary.initials = make_initials(&primary.name);
+                }
                 if primary.avatar_path.is_none() {
                     primary.avatar_path = dup.avatar_path;
                 }
@@ -8654,6 +9031,23 @@ fn push_unique_actor(
     true
 }
 
+fn format_receipt_time(ts_secs: i64) -> String {
+    if ts_secs <= 0 {
+        return String::new();
+    }
+    let (t, d) = crate::live::format_unix_ts(ts_secs);
+    match d.as_str() {
+        "Today" | "Yesterday" => format!("{d}, {t}"),
+        _ => {
+            if let Some(dt) = chrono::TimeZone::timestamp_opt(&chrono::Local, ts_secs, 0).single() {
+                dt.format("%b %-d, %H:%M").to_string()
+            } else {
+                format!("{d} {t}")
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_receipt_to_message(
     msg: &mut Message,
@@ -8664,28 +9058,106 @@ fn apply_receipt_to_message(
     actor_alt_jid: Option<&str>,
     lid_pn_map: &HashMap<String, String>,
     status: DeliveryStatus,
+    timestamp_secs: i64,
 ) -> bool {
     if !msg.outgoing {
         return false;
     }
     if !is_group {
-        let next = msg.status.advance(status);
+        let eff_status = if status == DeliveryStatus::Played && msg.voice_note.is_none() {
+            DeliveryStatus::Read
+        } else {
+            status
+        };
+        let mut changed = false;
+        let next = msg.status.advance(eff_status);
         if next != msg.status {
             msg.status = next;
-            return true;
+            changed = true;
         }
-        return false;
+        if timestamp_secs > 0 {
+            match eff_status {
+                DeliveryStatus::Played => {
+                    if msg.direct_played_at.is_none() {
+                        msg.direct_played_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                    if msg.direct_read_at.is_none() {
+                        msg.direct_read_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                    if msg.direct_delivered_at.is_none() {
+                        msg.direct_delivered_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                }
+                DeliveryStatus::Read => {
+                    if msg.direct_read_at.is_none() {
+                        msg.direct_read_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                    if msg.direct_delivered_at.is_none() {
+                        msg.direct_delivered_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                }
+                DeliveryStatus::Delivered => {
+                    if msg.direct_delivered_at.is_none() {
+                        msg.direct_delivered_at = Some(timestamp_secs);
+                        changed = true;
+                    }
+                }
+                DeliveryStatus::Pending | DeliveryStatus::Sent => {}
+            }
+        }
+        return changed;
     }
 
-    // Group chat: track per-participant Delivered & Read actors and only advance the
-    // aggregate tick to Delivered / Read once ALL other participants have received / read!
+    // Group chat: track per-participant Delivered, Read & Played actors (+ timestamps)
+    // and only advance the aggregate tick once ALL other members have reached that state!
     let mut changed = false;
     if let Some(actor) = actor_jid.filter(|s| !s.is_empty() && !s.ends_with("@g.us")) {
         let canon = canonical_actor_key(actor, actor_alt_jid, lid_pn_map);
         let digits = jid_user_digits(&canon);
         let is_self = !my_digits.is_empty() && !digits.is_empty() && digits == my_digits;
         if !is_self {
-            match status {
+            let eff_group_status = if status == DeliveryStatus::Played && msg.voice_note.is_none() {
+                DeliveryStatus::Read
+            } else {
+                status
+            };
+            match eff_group_status {
+                DeliveryStatus::Played => {
+                    if push_unique_actor(&mut msg.played_by, &canon, lid_pn_map) {
+                        changed = true;
+                    }
+                    if push_unique_actor(&mut msg.read_by, &canon, lid_pn_map) {
+                        changed = true;
+                    }
+                    if push_unique_actor(&mut msg.delivered_by, &canon, lid_pn_map) {
+                        changed = true;
+                    }
+                    if timestamp_secs > 0 {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.played_at.entry(canon.clone())
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.read_at.entry(canon.clone())
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.delivered_at.entry(canon)
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                    }
+                }
                 DeliveryStatus::Read => {
                     if push_unique_actor(&mut msg.read_by, &canon, lid_pn_map) {
                         changed = true;
@@ -8693,19 +9165,43 @@ fn apply_receipt_to_message(
                     if push_unique_actor(&mut msg.delivered_by, &canon, lid_pn_map) {
                         changed = true;
                     }
+                    if timestamp_secs > 0 {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.read_at.entry(canon.clone())
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.delivered_at.entry(canon)
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                    }
                 }
                 DeliveryStatus::Delivered => {
                     if push_unique_actor(&mut msg.delivered_by, &canon, lid_pn_map) {
                         changed = true;
                     }
+                    if timestamp_secs > 0 {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            msg.delivered_at.entry(canon)
+                        {
+                            e.insert(timestamp_secs);
+                            changed = true;
+                        }
+                    }
                 }
-                DeliveryStatus::Sent => {}
+                DeliveryStatus::Pending | DeliveryStatus::Sent => {}
             }
         }
     }
 
     if let Some(others) = expected_others {
-        let computed = if msg.read_by.len() >= others {
+        let computed = if msg.voice_note.is_some() && msg.played_by.len() >= others {
+            DeliveryStatus::Played
+        } else if msg.read_by.len() >= others {
             DeliveryStatus::Read
         } else if msg.delivered_by.len() >= others {
             DeliveryStatus::Delivered
@@ -8713,9 +9209,8 @@ fn apply_receipt_to_message(
             DeliveryStatus::Sent
         };
         if computed != msg.status {
-            // Recompute strictly from per-participant counts when we have participant receipts
-            // (so a previously premature single-member tick gets corrected immediately too!).
-            if !msg.delivered_by.is_empty() || !msg.read_by.is_empty() {
+            if !msg.delivered_by.is_empty() || !msg.read_by.is_empty() || !msg.played_by.is_empty()
+            {
                 let next = msg.status.advance(computed);
                 if next != msg.status {
                     msg.status = next;
@@ -8727,19 +9222,54 @@ fn apply_receipt_to_message(
     changed
 }
 
+fn rekey_receipt_timestamps(
+    map: &mut HashMap<String, i64>,
+    lid_pn_map: &HashMap<String, String>,
+) {
+    if map.is_empty() {
+        return;
+    }
+    let mut rekeyed: HashMap<String, i64> = HashMap::with_capacity(map.len());
+    for (k, ts) in std::mem::take(map) {
+        let canon = canonical_actor_key(&k, None, lid_pn_map);
+        rekeyed
+            .entry(canon)
+            .and_modify(|cur| {
+                if ts > 0 && (*cur <= 0 || ts < *cur) {
+                    *cur = ts;
+                }
+            })
+            .or_insert(ts);
+    }
+    *map = rekeyed;
+}
+
 fn recompute_group_chat_statuses(chat: &mut Chat, lid_pn_map: &HashMap<String, String>) {
     let Some(others) = group_expected_others(chat) else {
         return;
     };
     for m in &mut chat.messages {
-        if !m.outgoing || (m.delivered_by.is_empty() && m.read_by.is_empty()) {
+        if !m.outgoing
+            || (m.delivered_by.is_empty() && m.read_by.is_empty() && m.played_by.is_empty())
+        {
             continue;
         }
-        // Deduplicate any LID/PN pairs now that lid_pn_map has been updated
+        // Deduplicate any LID/PN pairs and re-key stored timestamps now that lid_pn_map has updated
+        rekey_receipt_timestamps(&mut m.played_at, lid_pn_map);
+        rekey_receipt_timestamps(&mut m.read_at, lid_pn_map);
+        rekey_receipt_timestamps(&mut m.delivered_at, lid_pn_map);
+        let mut dedup_played: Vec<String> = Vec::new();
+        for j in &m.played_by {
+            let c = canonical_actor_key(j, None, lid_pn_map);
+            push_unique_actor(&mut dedup_played, &c, lid_pn_map);
+        }
         let mut dedup_read: Vec<String> = Vec::new();
         for j in &m.read_by {
             let c = canonical_actor_key(j, None, lid_pn_map);
             push_unique_actor(&mut dedup_read, &c, lid_pn_map);
+        }
+        for j in &dedup_played {
+            push_unique_actor(&mut dedup_read, j, lid_pn_map);
         }
         let mut dedup_deliv: Vec<String> = Vec::new();
         for j in &m.delivered_by {
@@ -8749,10 +9279,13 @@ fn recompute_group_chat_statuses(chat: &mut Chat, lid_pn_map: &HashMap<String, S
         for j in &dedup_read {
             push_unique_actor(&mut dedup_deliv, j, lid_pn_map);
         }
+        m.played_by = dedup_played;
         m.read_by = dedup_read;
         m.delivered_by = dedup_deliv;
 
-        let computed = if m.read_by.len() >= others {
+        let computed = if m.voice_note.is_some() && m.played_by.len() >= others {
+            DeliveryStatus::Played
+        } else if m.read_by.len() >= others {
             DeliveryStatus::Read
         } else if m.delivered_by.len() >= others {
             DeliveryStatus::Delivered
@@ -9143,6 +9676,13 @@ mod perf_tests {
             translated_body: None,
             delivered_by: Vec::new(),
             read_by: Vec::new(),
+            played_by: Vec::new(),
+            delivered_at: HashMap::new(),
+            read_at: HashMap::new(),
+            played_at: HashMap::new(),
+            direct_delivered_at: None,
+            direct_read_at: None,
+            direct_played_at: None,
             reactions: Vec::new(),
         }
     }
@@ -9278,5 +9818,314 @@ mod perf_tests {
             MobileTab::Inbox,
             true
         ));
+    }
+
+    #[test]
+    fn pending_to_sent_and_played_voice_receipt_progression() {
+        let mut dm_voice = mk_msg(10, 1_700_000_000);
+        dm_voice.outgoing = true;
+        dm_voice.status = DeliveryStatus::Pending;
+        dm_voice.voice_note = Some(crate::model::VoiceNote {
+            duration_secs: 5,
+            bars: vec![40, 70, 50],
+        });
+        let map = HashMap::new();
+        dm_voice.status = dm_voice.status.advance(DeliveryStatus::Sent);
+        assert_eq!(dm_voice.status, DeliveryStatus::Sent);
+        apply_receipt_to_message(
+            &mut dm_voice,
+            false,
+            None,
+            "15550000000",
+            None,
+            None,
+            &map,
+            DeliveryStatus::Delivered,
+            1_700_000_010,
+        );
+        assert_eq!(dm_voice.status, DeliveryStatus::Delivered);
+        assert_eq!(dm_voice.direct_delivered_at, Some(1_700_000_010));
+
+        apply_receipt_to_message(
+            &mut dm_voice,
+            false,
+            None,
+            "15550000000",
+            None,
+            None,
+            &map,
+            DeliveryStatus::Played,
+            1_700_000_025,
+        );
+        assert_eq!(dm_voice.status, DeliveryStatus::Played);
+        assert_eq!(dm_voice.direct_played_at, Some(1_700_000_025));
+
+        // Group voice note requires ALL members to play before status reaches Played.
+        let mut grp_voice = mk_msg(11, 1_700_000_000);
+        grp_voice.outgoing = true;
+        grp_voice.status = DeliveryStatus::Sent;
+        grp_voice.voice_note = dm_voice.voice_note.clone();
+        apply_receipt_to_message(
+            &mut grp_voice,
+            true,
+            Some(2),
+            "15550000000",
+            Some("111@s.whatsapp.net"),
+            None,
+            &map,
+            DeliveryStatus::Played,
+            1_700_000_030,
+        );
+        assert_eq!(grp_voice.status, DeliveryStatus::Sent);
+        assert_eq!(grp_voice.played_by.len(), 1);
+        apply_receipt_to_message(
+            &mut grp_voice,
+            true,
+            Some(2),
+            "15550000000",
+            Some("222@s.whatsapp.net"),
+            None,
+            &map,
+            DeliveryStatus::Read,
+            1_700_000_040,
+        );
+        assert_eq!(grp_voice.status, DeliveryStatus::Read);
+        apply_receipt_to_message(
+            &mut grp_voice,
+            true,
+            Some(2),
+            "15550000000",
+            Some("222@s.whatsapp.net"),
+            None,
+            &map,
+            DeliveryStatus::Played,
+            1_700_000_050,
+        );
+        assert_eq!(grp_voice.status, DeliveryStatus::Played);
+        assert_eq!(grp_voice.played_at.get("222@s.whatsapp.net"), Some(&1_700_000_050));
+    }
+
+    #[test]
+    fn per_chat_read_receipt_mode_overrides_global_setting() {
+        use crate::model::ReadReceiptMode;
+        assert!(ReadReceiptMode::Default.should_send(true));
+        assert!(!ReadReceiptMode::Default.should_send(false));
+        assert!(ReadReceiptMode::AlwaysSend.should_send(false));
+        assert!(ReadReceiptMode::AlwaysSend.should_send(true));
+        assert!(!ReadReceiptMode::NeverSend.should_send(true));
+        assert!(!ReadReceiptMode::NeverSend.should_send(false));
+    }
+
+    #[test]
+    fn stealth_read_hides_outgoing_ticks_while_showing_incoming_colored_ticks() {
+        use crate::model::ReadReceiptMode;
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings deserialize");
+        assert!(legacy.keep_receiving_read_receipts);
+
+        // Even when global receipts are off ("hide from all") or chat is set to NeverSend ("hide from one person"):
+        assert!(!ReadReceiptMode::Default.should_send(false));
+        assert!(!ReadReceiptMode::NeverSend.should_send(true));
+
+        // Incoming Read / Played receipts on our outgoing messages still advance and record timestamps
+        // so we see double colored ticks on our side.
+        let mut msg = mk_msg(1, 100);
+        msg.wa_id = Some("wa-out-1".to_owned());
+        msg.outgoing = true;
+        msg.status = DeliveryStatus::Delivered;
+        let lid_pn = HashMap::new();
+        assert!(apply_receipt_to_message(
+            &mut msg,
+            false,
+            None,
+            "905550000000",
+            Some("905551112233@s.whatsapp.net"),
+            None,
+            &lid_pn,
+            DeliveryStatus::Read,
+            1_700_000_250,
+        ));
+        assert_eq!(msg.status, DeliveryStatus::Read);
+        assert_eq!(msg.direct_read_at, Some(1_700_000_250));
+
+        let mut voice = mk_msg(2, 105);
+        voice.wa_id = Some("wa-voice-1".to_owned());
+        voice.outgoing = true;
+        voice.status = DeliveryStatus::Read;
+        voice.voice_note = Some(crate::model::VoiceNote {
+            duration_secs: 5,
+            bars: vec![40, 70, 50],
+        });
+        assert!(apply_receipt_to_message(
+            &mut voice,
+            false,
+            None,
+            "905550000000",
+            Some("905551112233@s.whatsapp.net"),
+            None,
+            &lid_pn,
+            DeliveryStatus::Played,
+            1_700_000_360,
+        ));
+        assert_eq!(voice.status, DeliveryStatus::Played);
+        assert_eq!(voice.direct_played_at, Some(1_700_000_360));
+    }
+
+    #[test]
+    fn merge_duplicate_chats_preserves_receipt_mode_and_metadata() {
+        let primary = Chat {
+            id: 1,
+            wa_jid: Some("10000001@lid".to_owned()),
+            alt_jid: None,
+            name: "+10000001".to_owned(),
+            nickname: None,
+            initials: "+1".to_owned(),
+            phone: "+10000001".to_owned(),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            notes: String::new(),
+            folders: vec!["Work".to_owned()],
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 1,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 100,
+            last_time: "10:00".to_owned(),
+            messages: vec![mk_msg(1, 100)],
+            draft: String::new(),
+        };
+        let mut dup = primary.clone();
+        dup.id = 2;
+        dup.wa_jid = Some("905551112233@s.whatsapp.net".to_owned());
+        dup.name = "Alice".to_owned();
+        dup.pinned = true;
+        dup.muted = true;
+        dup.muted_until_secs = Some(2_000_000_000);
+        dup.favorite = true;
+        dup.folders = vec!["VIP".to_owned(), "Work".to_owned()];
+        dup.notes = "Important".to_owned();
+        dup.read_receipt_mode = crate::model::ReadReceiptMode::NeverSend;
+
+        let mut acc = Account {
+            id: 1,
+            provider: AccountProvider::WhatsApp,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            phone: String::new(),
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::from([(
+                "10000001@lid".to_owned(),
+                "905551112233@s.whatsapp.net".to_owned(),
+            )]),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![primary, dup],
+            active_chat_id: Some(2),
+        };
+        merge_duplicate_chats(&mut acc);
+        assert_eq!(acc.chats.len(), 1);
+        let merged = &acc.chats[0];
+        assert_eq!(merged.name, "Alice");
+        assert!(merged.pinned);
+        assert!(merged.muted);
+        assert_eq!(merged.muted_until_secs, Some(2_000_000_000));
+        assert!(merged.favorite);
+        assert_eq!(
+            merged.read_receipt_mode,
+            crate::model::ReadReceiptMode::NeverSend
+        );
+        assert_eq!(merged.notes, "Important");
+        assert_eq!(merged.folders, vec!["Work".to_owned(), "VIP".to_owned()]);
+        assert_eq!(acc.active_chat_id, Some(merged.id));
+    }
+
+    #[test]
+    fn recompute_group_chat_statuses_rekeys_timestamps_on_lid_pn_resolution() {
+        let mut msg = mk_msg(10, 1_700_000_000);
+        msg.outgoing = true;
+        msg.status = DeliveryStatus::Delivered;
+        msg.delivered_by = vec!["10000002@lid".to_owned()];
+        msg.read_by = vec!["10000002@lid".to_owned()];
+        msg.delivered_at
+            .insert("10000002@lid".to_owned(), 1_700_000_010);
+        msg.read_at
+            .insert("10000002@lid".to_owned(), 1_700_000_020);
+
+        let mut chat = Chat {
+            id: 99,
+            wa_jid: Some("1203630000001@g.us".to_owned()),
+            alt_jid: None,
+            name: "Group".to_owned(),
+            nickname: None,
+            initials: "GR".to_owned(),
+            phone: String::new(),
+            subtitle: "2 members".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: Some(2),
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: true,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 0,
+            last_time: String::new(),
+            messages: vec![msg],
+            draft: String::new(),
+        };
+        let lid_pn_map = HashMap::from([(
+            "10000002@lid".to_owned(),
+            "905552223344@s.whatsapp.net".to_owned(),
+        )]);
+        recompute_group_chat_statuses(&mut chat, &lid_pn_map);
+        let m = &chat.messages[0];
+        assert_eq!(m.status, DeliveryStatus::Read);
+        assert_eq!(m.read_by, vec!["905552223344@s.whatsapp.net".to_owned()]);
+        assert_eq!(
+            m.read_at.get("905552223344@s.whatsapp.net").copied(),
+            Some(1_700_000_020)
+        );
+        assert_eq!(
+            m.delivered_at.get("905552223344@s.whatsapp.net").copied(),
+            Some(1_700_000_010)
+        );
+        assert!(!m.read_at.contains_key("10000002@lid"));
     }
 }

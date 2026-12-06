@@ -890,6 +890,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut toggle_archive: Option<(u64, u64)> = None;
             let mut toggle_unread: Option<(u64, u64)> = None;
             let mut toggle_folder: Option<(u64, u64, String)> = None;
+            let mut set_receipt_mode: Option<(u64, u64, crate::model::ReadReceiptMode)> = None;
             let privacy_blur = app.settings.privacy_blur;
             let custom_folders_menu = app.settings.custom_folders.clone();
 
@@ -1349,11 +1350,16 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 if !has_draft {
                                     if let Some(status) = c.last_outgoing_status() {
                                         let (ic, col) = match status {
-                                            DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
+                                            DeliveryStatus::Read | DeliveryStatus::Played => {
+                                                (Icon::CheckDouble, palette.read)
+                                            }
                                             DeliveryStatus::Delivered => {
                                                 (Icon::CheckDouble, palette.secondary)
                                             }
-                                            DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
+                                            DeliveryStatus::Sent => {
+                                                (Icon::CheckSingle, palette.secondary)
+                                            }
+                                            DeliveryStatus::Pending => (Icon::Clock, palette.dim),
                                         };
                                         let tr = egui::Rect::from_center_size(
                                             pos2(prev_x + 7.0, rect.top() + 49.0),
@@ -1692,10 +1698,19 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             c.archived,
                             c.unread_count,
                             c.folders.clone(),
+                            c.read_receipt_mode,
                         )
                     });
-                if let Some((cname, is_pinned, is_muted, muted_until, is_archived, unread_n, folders)) =
-                    snap
+                if let Some((
+                    cname,
+                    is_pinned,
+                    is_muted,
+                    muted_until,
+                    is_archived,
+                    unread_n,
+                    folders,
+                    cur_receipt_mode,
+                )) = snap
                 {
                     let merged_accounts: Vec<(u64, u64, String, usize)> = if app
                         .mobile_inbox_account
@@ -1925,6 +1940,52 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         });
                                     }
                                     ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new("Read ticks sent to this chat")
+                                            .size(12.5)
+                                            .color(palette.secondary),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        use crate::model::ReadReceiptMode;
+                                        for (mode, lbl) in [
+                                            (ReadReceiptMode::Default, "Default"),
+                                            (ReadReceiptMode::AlwaysSend, "Blue ticks"),
+                                            (ReadReceiptMode::NeverSend, "Gray only"),
+                                        ] {
+                                            let active = cur_receipt_mode == mode;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lbl).size(13.5).color(
+                                                            if active {
+                                                                palette.on_accent
+                                                            } else {
+                                                                palette.text
+                                                            },
+                                                        ),
+                                                    )
+                                                    .min_size(vec2(84.0, 38.0))
+                                                    .fill(if active {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.surface
+                                                    })
+                                                    .corner_radius(CornerRadius::same(10)),
+                                                )
+                                                .clicked()
+                                            {
+                                                set_receipt_mode =
+                                                    Some((sheet_aid, sheet_cid, mode));
+                                                close_sheet = true;
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new("You still see their colored ticks even when set to Gray only.")
+                                            .size(11.2)
+                                            .color(palette.dim),
+                                    );
+                                    ui.add_space(5.0);
                                     if sheet_btn(
                                         ui,
                                         if unread_n > 0 { "Mark as read" } else { "Mark as unread" },
@@ -1993,6 +2054,9 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             if let Some((aid, cid, folder)) = toggle_folder {
                 app.toggle_chat_folder_for_account(aid, cid, &folder);
+            }
+            if let Some((aid, cid, mode)) = set_receipt_mode {
+                app.set_chat_read_receipt_mode(aid, cid, mode);
             }
             if let Some((aid, cid)) = toggle_unread {
                 if let Some(c) = app

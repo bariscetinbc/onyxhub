@@ -1739,14 +1739,70 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             &mut app.settings.privacy_blur,
             &mut app.dirty,
         );
+        let prev_send_read = app.settings.send_read_receipts;
         toggle_row(
             ui,
             palette,
-            "Send read receipts",
-            "Mark incoming chats as read when you open them.",
+            "Send my blue ticks by default",
+            "Turn OFF so everyone sees gray ticks when you read their messages in OnyxHub, while you still see double colored ticks when they read yours. You can override individual chats anytime.",
             &mut app.settings.send_read_receipts,
             &mut app.dirty,
         );
+        if prev_send_read && !app.settings.send_read_receipts && app.settings.keep_receiving_read_receipts
+        {
+            app.ensure_server_read_receipts_for_connected_accounts();
+        }
+        let prev_keep_rx = app.settings.keep_receiving_read_receipts;
+        toggle_row(
+            ui,
+            palette,
+            "Always see others' colored ticks",
+            "Keeps WhatsApp's server delivering others' read ticks to you even when you hide your own blue ticks for some or all people.",
+            &mut app.settings.keep_receiving_read_receipts,
+            &mut app.dirty,
+        );
+        if !prev_keep_rx && app.settings.keep_receiving_read_receipts {
+            app.ensure_server_read_receipts_for_connected_accounts();
+        }
+        let override_count: usize = app
+            .accounts
+            .iter()
+            .flat_map(|a| a.chats.iter())
+            .filter(|c| c.read_receipt_mode != crate::model::ReadReceiptMode::Default)
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.button("Hide my ticks for all").clicked() {
+                app.set_all_chats_read_receipt_mode(true);
+            }
+            if ui.button("Blue ticks for all").clicked() {
+                app.set_all_chats_read_receipt_mode(false);
+            }
+            if override_count > 0 {
+                ui.label(
+                    RichText::new(format!("{override_count} per-chat custom rule(s)"))
+                        .size(11.5)
+                        .color(palette.dim),
+                );
+            }
+        });
+        let server_disabled_any = app
+            .accounts
+            .iter()
+            .any(|a| app.link_status(a.id).is_connected() && app.server_read_receipts.get(&a.id) == Some(&false));
+        if server_disabled_any {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("WhatsApp server read receipts are currently OFF on this account, so other people's colored ticks won't reach you yet.")
+                        .size(11.5)
+                        .color(palette.warning),
+                );
+                if ui.button("Enable receiving colored ticks").clicked() {
+                    app.ensure_server_read_receipts_for_connected_accounts();
+                }
+            });
+        }
         toggle_row(
             ui,
             palette,

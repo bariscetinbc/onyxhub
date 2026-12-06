@@ -214,6 +214,8 @@ pub struct AppSettings {
     pub app_lock_timeout_mins: u32,
     pub privacy_blur: bool,
     pub send_read_receipts: bool,
+    #[serde(default = "default_true")]
+    pub keep_receiving_read_receipts: bool,
 
     // Composer Quick Replies & Custom Chat Folders
     pub quick_replies: Vec<QuickReplySnippet>,
@@ -321,6 +323,7 @@ impl Default for AppSettings {
             app_lock_timeout_mins: 0,
             privacy_blur: false,
             send_read_receipts: true,
+            keep_receiving_read_receipts: true,
 
             quick_replies: default_quick_replies(),
             custom_folders: Vec::new(),
@@ -349,21 +352,25 @@ impl Default for AppSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryStatus {
+    Pending,
     Sent,
     Delivered,
     Read,
+    Played,
 }
 
 impl DeliveryStatus {
     pub fn rank(self) -> u8 {
         match self {
+            Self::Pending => 0,
             Self::Sent => 1,
             Self::Delivered => 2,
             Self::Read => 3,
+            Self::Played => 4,
         }
     }
 
-    /// Monotonically advances message delivery state (`Sent -> Delivered -> Read`)
+    /// Monotonically advances message delivery state (`Pending -> Sent -> Delivered -> Read -> Played`)
     /// so out-of-order multi-device receipts never downgrade blue ticks back to grey.
     pub fn advance(self, next: Self) -> Self {
         if next.rank() > self.rank() {
@@ -375,9 +382,37 @@ impl DeliveryStatus {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Pending => "Sending…",
             Self::Sent => "Sent",
             Self::Delivered => "Delivered",
             Self::Read => "Read",
+            Self::Played => "Played",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadReceiptMode {
+    #[default]
+    Default,
+    AlwaysSend,
+    NeverSend,
+}
+
+impl ReadReceiptMode {
+    pub fn should_send(self, global_enabled: bool) -> bool {
+        match self {
+            Self::Default => global_enabled,
+            Self::AlwaysSend => true,
+            Self::NeverSend => false,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::AlwaysSend => "Blue ticks",
+            Self::NeverSend => "Gray only",
         }
     }
 }
@@ -513,6 +548,20 @@ pub struct Message {
     pub delivered_by: Vec<String>,
     #[serde(default)]
     pub read_by: Vec<String>,
+    #[serde(default)]
+    pub played_by: Vec<String>,
+    #[serde(default)]
+    pub delivered_at: HashMap<String, i64>,
+    #[serde(default)]
+    pub read_at: HashMap<String, i64>,
+    #[serde(default)]
+    pub played_at: HashMap<String, i64>,
+    #[serde(default)]
+    pub direct_delivered_at: Option<i64>,
+    #[serde(default)]
+    pub direct_read_at: Option<i64>,
+    #[serde(default)]
+    pub direct_played_at: Option<i64>,
     pub reactions: Vec<String>,
     #[serde(default)]
     pub voice_transcript: Option<String>,
@@ -579,6 +628,8 @@ pub struct Chat {
     pub disappearing_secs: u32,
     #[serde(default)]
     pub notify_sound: Option<NotificationTone>,
+    #[serde(default)]
+    pub read_receipt_mode: ReadReceiptMode,
     pub unread_count: usize,
     pub typing_text: Option<String>,
     pub avatar_seed: u32,

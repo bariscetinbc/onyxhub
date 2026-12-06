@@ -268,8 +268,8 @@ fn run_linux_dbus_notify_loop(
     action_rule.path = Some("/org/freedesktop/Notifications".into());
     {
         let targets_c = Arc::clone(&targets);
-        let tx_c = evt_tx.clone();
-        let waker_c = waker.clone();
+        let tx_c = evt_tx;
+        let waker_c = waker;
         let _ = conn.add_match(action_rule, move |_: (), _conn, msg| {
             if let (Some(nid), Some(action)) = msg.get2::<u32, String>() {
                 if action == "default" {
@@ -1032,7 +1032,7 @@ impl VoiceRecorder {
                         "libopus".into(),
                         "-b:a".into(),
                         "24k".into(),
-                        out_str.clone(),
+                        out_str,
                     ],
                 ),
             ];

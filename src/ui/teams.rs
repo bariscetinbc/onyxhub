@@ -25,7 +25,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let default_url = if acc_url.trim().is_empty() {
         provider.default_url().to_owned()
     } else {
-        acc_url.clone()
+        acc_url
     };
     let status = app.teams_status(acc_id);
     let mut do_retry = false;

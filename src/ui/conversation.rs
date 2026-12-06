@@ -3862,7 +3862,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 palette.text,
                                             ));
                                             items.push((7, "Select", palette.text));
-                                            if is_out && is_group {
+                                            if is_out {
                                                 items.push((8, "Message Info", palette.text));
                                             }
                                             items.push((9, "Delete for Me", palette.warning));
@@ -4383,11 +4383,14 @@ fn render_message_row(
                         );
                         if msg.outgoing {
                             let (tick_icon, tick_col) = match msg.status {
-                                DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
+                                DeliveryStatus::Played | DeliveryStatus::Read => {
+                                    (Icon::CheckDouble, palette.read)
+                                }
                                 DeliveryStatus::Delivered => {
                                     (Icon::CheckDouble, palette.secondary)
                                 }
                                 DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
+                                DeliveryStatus::Pending => (Icon::Clock, palette.dim),
                             };
                             paint_icon(
                                 painter,
@@ -4930,6 +4933,29 @@ fn render_message_row(
                                                 .size(10.5)
                                                 .color(palette.secondary),
                                             );
+                                            if msg.outgoing {
+                                                let (mic_r, mic_resp) = ui.allocate_exact_size(
+                                                    vec2(12.0, 12.0),
+                                                    Sense::hover(),
+                                                );
+                                                let played =
+                                                    msg.status == DeliveryStatus::Played;
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    mic_r,
+                                                    Icon::Mic,
+                                                    if played {
+                                                        palette.read
+                                                    } else {
+                                                        palette.secondary
+                                                    },
+                                                );
+                                                let _ = mic_resp.on_hover_text(if played {
+                                                    "Voice note played"
+                                                } else {
+                                                    "Not played yet"
+                                                });
+                                            }
                                             if is_playing
                                                 && ui.small_button(format!("{voice_speed:.1}x")).clicked()
                                             {
@@ -5838,7 +5864,7 @@ fn render_message_row(
                         }
                     }
                 });
-                if msg.outgoing && is_group && ui.button("Message Info").clicked() {
+                if msg.outgoing && ui.button("Message Info").clicked() {
                     *action_msg_info = Some(msg.id);
                     ui.close();
                 }
@@ -5976,25 +6002,29 @@ fn paint_status_tick(
     group_others_count: Option<usize>,
     action_msg_info: &mut Option<u64>,
 ) {
-    let sense = if is_group {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (tick_r, resp) = ui.allocate_exact_size(vec2(15.0, 11.0), sense);
+    let (tick_r, resp) = ui.allocate_exact_size(vec2(15.0, 11.0), Sense::click());
     let (ic, col) = match msg.status {
+        DeliveryStatus::Pending => (Icon::Clock, palette.dim),
         DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
         DeliveryStatus::Delivered => (Icon::CheckDouble, palette.secondary),
-        DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
+        DeliveryStatus::Read | DeliveryStatus::Played => (Icon::CheckDouble, palette.read),
     };
     paint_icon(ui.painter(), tick_r, ic, col);
     let tip = if is_group {
-        let r_cnt = msg.read_by.len();
+        let p_cnt = msg.played_by.len();
+        let r_cnt = msg.read_by.len().max(p_cnt);
         let d_cnt = msg.delivered_by.len().max(r_cnt);
         if let Some(total) = group_others_count {
             match msg.status {
+                DeliveryStatus::Played => {
+                    format!("Played by everyone ({total}/{total}) · click for Message Info")
+                }
                 DeliveryStatus::Read => {
-                    format!("Read by everyone ({total}/{total}) · click for Message Info")
+                    if msg.voice_note.is_some() {
+                        format!("Read by everyone · Played by {p_cnt}/{total} · click for Message Info")
+                    } else {
+                        format!("Read by everyone ({total}/{total}) · click for Message Info")
+                    }
                 }
                 DeliveryStatus::Delivered => format!(
                     "Delivered to all ({total}/{total}) · Read by {r_cnt}/{total} · click for Message Info"
@@ -6002,6 +6032,7 @@ fn paint_status_tick(
                 DeliveryStatus::Sent => format!(
                     "Sent · Delivered to {d_cnt}/{total} · Read by {r_cnt}/{total} · click for Message Info"
                 ),
+                DeliveryStatus::Pending => "Sending… · click for Message Info".to_owned(),
             }
         } else {
             format!(
@@ -6010,12 +6041,12 @@ fn paint_status_tick(
             )
         }
     } else {
-        msg.status.label().to_owned()
+        format!("{} · click for Message Info", msg.status.label())
     };
-    if resp.hovered() && is_group {
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if resp.on_hover_text(tip).clicked() && is_group {
+    if resp.on_hover_text(tip).clicked() {
         *action_msg_info = Some(msg.id);
     }
 }
@@ -6539,6 +6570,7 @@ fn show_contact_info_panel(
     let mut clear_wp = false;
     let mut set_disappearing: Option<u32> = None;
     let mut set_notify_sound: Option<Option<crate::model::NotificationTone>> = None;
+    let mut set_receipt_mode: Option<crate::model::ReadReceiptMode> = None;
     let mut admin_op: Option<crate::live::GroupAdminOp> = None;
     let mut update_nickname: Option<Option<String>> = None;
 
@@ -7711,6 +7743,52 @@ fn show_contact_info_panel(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
+                                    RichText::new("Read ticks:")
+                                        .size(11.5)
+                                        .color(palette.secondary),
+                                );
+                                use crate::model::ReadReceiptMode;
+                                for mode in [
+                                    ReadReceiptMode::Default,
+                                    ReadReceiptMode::AlwaysSend,
+                                    ReadReceiptMode::NeverSend,
+                                ] {
+                                    let active = chat.read_receipt_mode == mode;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(mode.label()).size(10.5).color(
+                                                    if active {
+                                                        palette.on_accent
+                                                    } else {
+                                                        palette.text
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if active {
+                                                palette.accent
+                                            } else {
+                                                palette.panel
+                                            })
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        set_receipt_mode = Some(mode);
+                                    }
+                                }
+                            });
+                            if !chat.read_receipt_mode.should_send(app.settings.send_read_receipts) {
+                                ui.label(
+                                    RichText::new("Stealth read: they only see gray ticks when you read here, while you still see their colored ticks when they read yours. (Opening on your phone's WhatsApp app still uses your phone's setting.)")
+                                        .size(10.2)
+                                        .color(palette.dim),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
                                     RichText::new("Sound:")
                                         .size(11.5)
                                         .color(palette.secondary),
@@ -7846,6 +7924,9 @@ fn show_contact_info_panel(
             c.notify_sound = tone_opt;
             app.dirty = true;
         }
+    }
+    if let Some(mode) = set_receipt_mode {
+        app.set_chat_read_receipt_mode(app.active_account_id, chat.id, mode);
     }
     if let Some(op) = admin_op {
         if let Some(gjid) = chat.wa_jid.clone() {
@@ -8188,6 +8269,13 @@ mod bubble_layout_tests {
             poll: None,
             delivered_by: Vec::new(),
             read_by: Vec::new(),
+            played_by: Vec::new(),
+            delivered_at: std::collections::HashMap::new(),
+            read_at: std::collections::HashMap::new(),
+            played_at: std::collections::HashMap::new(),
+            direct_delivered_at: None,
+            direct_read_at: None,
+            direct_played_at: None,
             reactions: Vec::new(),
             voice_transcript: None,
             translated_body: None,

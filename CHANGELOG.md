@@ -2,6 +2,17 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.0.0
+
+### WhatsApp-Style Ticks, Stealth Per-Chat Read Receipts, Group Notifications & Polish
+- **Sending Clock & Played Voice-Note Status**: Live outgoing messages now display a sending clock icon until confirmed by WhatsApp's server, and outgoing voice messages upgrade from Read to a blue microphone **Played** state once all recipients listen to them (including a dedicated **Played by** section in Message Info).
+- **Message Info Timestamps for Both 1-on-1 & Group Chats**: Stored exact Delivered, Read, and Played timestamps per message (including history-sync per-user receipts), enabled Message Info for both 1-on-1 and group outgoing messages, and added remaining unread/unplayed/undelivered counts.
+- **Per-Person & Stealth Read Receipts**: Choose `Default`, `Blue ticks`, or `Gray only` per conversation (chat context menu, Contact Info drawer, and mobile long-press sheet), or hide blue ticks for everyone in Settings while still receiving and seeing double colored ticks on your own sent messages (with automatic WhatsApp server read-receipt privacy checks).
+- **Group Notification Names Fix**: Synced group and sender names into the background notification cache, updated cached subjects on live renames, and added on-demand live group metadata lookup so notifications no longer display raw numeric group IDs.
+- **Code Review Cleanup & Bug Fixes**: Removed unused dead functions and redundant clones across modules, fixed duplicate LID/PN chat merges dropping privacy/pin/mute/folder settings, preserved group receipt timestamps across LID-to-PN resolution, handled missing IDs on send completion, and expanded automated unit test coverage.
+
+---
+
 ## v2.7.0
 
 ### Android Web Sign-In, Chat Chimes, New Services & Code-Review Polish

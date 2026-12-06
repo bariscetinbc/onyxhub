@@ -484,6 +484,7 @@ pub enum Icon {
     Compose,
     MoreDots,
     Pin,
+    Clock,
     CheckDouble,
     CheckSingle,
     FileDoc,
@@ -799,6 +800,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 [pos2(c.x, c.y + s * 0.04), pos2(c.x, c.y + s * 0.32)],
                 stroke,
             );
+        }
+        Icon::Clock => {
+            let r = s * 0.36;
+            let clock_stroke = Stroke::new((s * 0.11).clamp(1.1, 1.6), color);
+            painter.circle_stroke(c, r, clock_stroke);
+            painter.line_segment([c, c + vec2(0.0, -r * 0.56)], clock_stroke);
+            painter.line_segment([c, c + vec2(r * 0.44, r * 0.24)], clock_stroke);
         }
         Icon::CheckSingle => {
             let w = rect.width();

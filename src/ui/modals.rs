@@ -540,10 +540,6 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
     }
 }
 
-pub fn render_qr_card(ui: &mut Ui, payload: &str) {
-    render_qr_card_sized(ui, payload, 196.0);
-}
-
 pub fn render_qr_card_sized(ui: &mut Ui, payload: &str, card_px: f32) {
     let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
         ui.label("Encoding QR code…");
@@ -4766,14 +4762,12 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
     }
 }
 
-/// WhatsApp-style Group Message Info popup showing exactly who has Read and Received an outgoing message.
+/// WhatsApp-style Message Info popup showing delivery, read, and voice played receipts (+ timestamps).
 fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     let Some((chat_id, msg_id)) = app.message_info_target else {
         return;
     };
-    let Some((status, expected_others, read_names, delivered_only_names, preview, ts)) =
-        app.resolve_message_info(chat_id, msg_id)
-    else {
+    let Some(info) = app.resolve_message_info(chat_id, msg_id) else {
         app.message_info_target = None;
         return;
     };
@@ -4782,8 +4776,8 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
     show_sheet_or_window(
         ctx,
         "Message Info",
-        380.0,
-        420.0,
+        388.0,
+        450.0,
         14,
         16,
         palette.overlay,
@@ -4798,14 +4792,39 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let short: String = preview.chars().take(120).collect();
+                    let short: String = info.preview.chars().take(120).collect();
                     ui.label(RichText::new(short).size(12.8).color(palette.text));
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        let (ic, ic_col) = match info.status {
+                            crate::model::DeliveryStatus::Pending => (Icon::Clock, palette.dim),
+                            crate::model::DeliveryStatus::Sent => {
+                                (Icon::CheckSingle, palette.secondary)
+                            }
+                            crate::model::DeliveryStatus::Delivered => {
+                                (Icon::CheckDouble, palette.secondary)
+                            }
+                            crate::model::DeliveryStatus::Read
+                            | crate::model::DeliveryStatus::Played => {
+                                (Icon::CheckDouble, palette.read)
+                            }
+                        };
+                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+                        paint_icon(ui.painter(), r, ic, ic_col);
+                        if info.is_voice
+                            && info.status == crate::model::DeliveryStatus::Played
+                        {
+                            let (mr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            paint_icon(ui.painter(), mr, Icon::Mic, palette.read);
+                        }
                         ui.label(
-                            RichText::new(format!("{ts} · {}", status.label()))
+                            RichText::new(format!("{} · {}", info.timestamp, info.status.label()))
                                 .size(11.0)
-                                .color(if status == crate::model::DeliveryStatus::Read {
+                                .color(if matches!(
+                                    info.status,
+                                    crate::model::DeliveryStatus::Read
+                                        | crate::model::DeliveryStatus::Played
+                                ) {
                                     palette.read
                                 } else {
                                     palette.secondary
@@ -4815,22 +4834,177 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
                 });
 
             ui.add_space(10.0);
-            let total_deliv = read_names.len() + delivered_only_names.len();
-            let remaining = expected_others.map(|tot| tot.saturating_sub(total_deliv));
 
             ScrollArea::vertical()
                 .id_salt("msg-info-scroll")
                 .max_height(ui.available_height().max(100.0))
                 .show(ui, |ui| {
-                    let read_hdr = match expected_others {
-                        Some(tot) => format!("Read by ({}/{})", read_names.len(), tot),
-                        None => format!("Read by ({})", read_names.len()),
+                    if !info.is_group {
+                        let status_row =
+                            |ui: &mut Ui, icon: Icon, icon_col: Color32, title: &str, time_val: &Option<String>, done: bool| {
+                                Frame::new()
+                                    .fill(palette.surface)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                vec2(15.0, 14.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_icon(ui.painter(), ir, icon, icon_col);
+                                            ui.label(
+                                                RichText::new(title)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if done {
+                                                        palette.text
+                                                    } else {
+                                                        palette.dim
+                                                    }),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let t = time_val.as_deref().unwrap_or(
+                                                        if done { "Recorded" } else { "—" },
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(t).size(11.5).color(
+                                                            if done {
+                                                                palette.secondary
+                                                            } else {
+                                                                palette.dim
+                                                            },
+                                                        ),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            };
+
+                        if info.is_voice {
+                            let played_done = info.status == crate::model::DeliveryStatus::Played;
+                            status_row(
+                                ui,
+                                Icon::Mic,
+                                if played_done { palette.read } else { palette.dim },
+                                "Played",
+                                &info.direct_played_time,
+                                played_done,
+                            );
+                        }
+                        let read_done = matches!(
+                            info.status,
+                            crate::model::DeliveryStatus::Read
+                                | crate::model::DeliveryStatus::Played
+                        );
+                        status_row(
+                            ui,
+                            Icon::CheckDouble,
+                            if read_done { palette.read } else { palette.dim },
+                            "Read",
+                            &info.direct_read_time,
+                            read_done,
+                        );
+                        let deliv_done = matches!(
+                            info.status,
+                            crate::model::DeliveryStatus::Delivered
+                                | crate::model::DeliveryStatus::Read
+                                | crate::model::DeliveryStatus::Played
+                        );
+                        status_row(
+                            ui,
+                            Icon::CheckDouble,
+                            if deliv_done {
+                                palette.secondary
+                            } else {
+                                palette.dim
+                            },
+                            "Delivered",
+                            &info.direct_delivered_time,
+                            deliv_done,
+                        );
+                        return;
+                    }
+
+                    let render_member_rows = |ui: &mut Ui, rows: &[(String, Option<String>, Option<String>)]| {
+                        for (name, sub, t) in rows {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(RichText::new(name).size(12.2).color(palette.text));
+                                    if let Some(p) = sub {
+                                        ui.label(RichText::new(p).size(10.5).color(palette.dim));
+                                    }
+                                });
+                                if let Some(ts_str) = t {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(ts_str)
+                                                    .size(10.8)
+                                                    .color(palette.secondary),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    };
+
+                    if info.is_voice {
+                        let p_cnt = info.played_rows.len();
+                        let played_hdr = match info.expected_others {
+                            Some(tot) => format!("Played by ({p_cnt}/{tot})"),
+                            None => format!("Played by ({p_cnt})"),
+                        };
+                        ui.label(RichText::new(played_hdr).size(12.0).strong().color(palette.read));
+                        ui.add_space(4.0);
+                        if info.played_rows.is_empty() {
+                            ui.label(
+                                RichText::new("No one has played this voice message yet")
+                                    .size(11.5)
+                                    .color(palette.dim),
+                            );
+                        } else {
+                            render_member_rows(ui, &info.played_rows);
+                        }
+                        if let Some(tot) = info.expected_others {
+                            let rem_play = tot.saturating_sub(p_cnt);
+                            if rem_play > 0 && p_cnt > 0 {
+                                ui.label(
+                                    RichText::new(format!("{rem_play} remaining to play"))
+                                        .size(11.0)
+                                        .color(palette.dim),
+                                );
+                            }
+                        }
+                        ui.add_space(10.0);
+                    }
+
+                    let total_read = info.played_rows.len() + info.read_rows.len();
+                    let read_hdr = match info.expected_others {
+                        Some(tot) => format!("Read by ({total_read}/{tot})"),
+                        None => format!("Read by ({total_read})"),
                     };
                     ui.label(RichText::new(read_hdr).size(12.0).strong().color(palette.read));
                     ui.add_space(4.0);
-                    if read_names.is_empty() {
-                        let msg_txt = if delivered_only_names.is_empty()
-                            && status == crate::model::DeliveryStatus::Read
+                    if info.read_rows.is_empty() {
+                        let msg_txt = if !info.played_rows.is_empty() {
+                            "Everyone who read it has also played it"
+                        } else if info.delivered_rows.is_empty()
+                            && matches!(
+                                info.status,
+                                crate::model::DeliveryStatus::Read
+                                    | crate::model::DeliveryStatus::Played
+                            )
                         {
                             "Read by everyone (historical message — WhatsApp only retains per-member lists for recent messages)"
                         } else {
@@ -4838,19 +5012,24 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
                         };
                         ui.label(RichText::new(msg_txt).size(11.5).color(palette.dim));
                     } else {
-                        for (name, sub) in &read_names {
-                            ui.label(RichText::new(name).size(12.2).color(palette.text));
-                            if let Some(p) = sub {
-                                ui.label(RichText::new(p).size(10.5).color(palette.dim));
-                            }
-                            ui.add_space(3.0);
+                        render_member_rows(ui, &info.read_rows);
+                    }
+                    if let Some(tot) = info.expected_others {
+                        let rem_read = tot.saturating_sub(total_read);
+                        if rem_read > 0 && total_read > 0 {
+                            ui.label(
+                                RichText::new(format!("{rem_read} remaining (or read receipts off)"))
+                                    .size(11.0)
+                                    .color(palette.dim),
+                            );
                         }
                     }
 
                     ui.add_space(10.0);
-                    let deliv_hdr = match expected_others {
-                        Some(tot) => format!("Delivered to ({}/{})", total_deliv, tot),
-                        None => format!("Delivered to ({})", total_deliv),
+                    let total_deliv = total_read + info.delivered_rows.len();
+                    let deliv_hdr = match info.expected_others {
+                        Some(tot) => format!("Delivered to ({total_deliv}/{tot})"),
+                        None => format!("Delivered to ({total_deliv})"),
                     };
                     ui.label(
                         RichText::new(deliv_hdr)
@@ -4859,24 +5038,19 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
                             .color(palette.accent),
                     );
                     ui.add_space(4.0);
-                    if delivered_only_names.is_empty() {
-                        let empty_msg = if !read_names.is_empty() {
+                    if info.delivered_rows.is_empty() {
+                        let empty_msg = if total_read > 0 {
                             "Everyone who received it has already read it"
                         } else {
                             "Waiting for delivery receipts…"
                         };
                         ui.label(RichText::new(empty_msg).size(11.5).color(palette.dim));
                     } else {
-                        for (name, sub) in &delivered_only_names {
-                            ui.label(RichText::new(name).size(12.2).color(palette.text));
-                            if let Some(p) = sub {
-                                ui.label(RichText::new(p).size(10.5).color(palette.dim));
-                            }
-                            ui.add_space(3.0);
-                        }
+                        render_member_rows(ui, &info.delivered_rows);
                     }
 
-                    if let Some(rem) = remaining {
+                    if let Some(tot) = info.expected_others {
+                        let rem = tot.saturating_sub(total_deliv);
                         if rem > 0 {
                             ui.add_space(8.0);
                             ui.label(

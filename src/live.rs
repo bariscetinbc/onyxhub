@@ -105,6 +105,14 @@ pub struct LiveMessageData {
     #[serde(default)]
     pub read_by: Vec<String>,
     #[serde(default)]
+    pub played_by: Vec<String>,
+    #[serde(default)]
+    pub delivered_at: HashMap<String, i64>,
+    #[serde(default)]
+    pub read_at: HashMap<String, i64>,
+    #[serde(default)]
+    pub played_at: HashMap<String, i64>,
+    #[serde(default)]
     pub reactions: Vec<String>,
 }
 
@@ -346,6 +354,7 @@ pub enum LiveEvent {
         actor_alt_jid: Option<String>,
         wa_ids: Vec<String>,
         status: DeliveryStatus,
+        timestamp_secs: i64,
     },
     MessageSent {
         account_id: u64,
@@ -405,6 +414,10 @@ pub enum LiveEvent {
         group_jid: String,
         message: String,
         left_group: bool,
+    },
+    ServerReadReceiptsState {
+        account_id: u64,
+        enabled: bool,
     },
     Log {
         level: &'static str,
@@ -510,6 +523,10 @@ pub enum LiveCommand {
     SyncContactsAndGroups {
         account_id: u64,
     },
+    SyncServerReadReceipts {
+        account_id: u64,
+        ensure_enabled: bool,
+    },
     EnrichChats {
         account_id: u64,
         targets: Vec<(String, Option<String>, bool)>,
@@ -583,6 +600,15 @@ pub enum LiveCommand {
         bg_argb: u32,
         recipient_jids: Vec<String>,
     },
+    PostBgGroupNotification {
+        account_id: u64,
+        chat_jid: String,
+        chat_id: u64,
+        sender_name: String,
+        acc_label: String,
+        show_name: bool,
+        body: String,
+    },
     Logout {
         account_id: u64,
         db_path: PathBuf,
@@ -633,6 +659,143 @@ pub(crate) struct BgNotifyConfig {
     pub muted_chat_jids: HashSet<(u64, String)>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub chat_ids_by_jid: HashMap<(u64, String), u64>,
+    pub chat_names_by_jid: HashMap<(u64, String), String>,
+    pub contact_names_by_jid: HashMap<(u64, String), String>,
+}
+
+pub(crate) fn normalize_bg_jid(jid: &str) -> String {
+    let t = jid.trim();
+    if let Some((user, domain)) = t.split_once('@') {
+        let bare = user.split(':').next().unwrap_or(user);
+        format!("{bare}@{domain}")
+    } else {
+        t.to_owned()
+    }
+}
+
+pub(crate) fn is_raw_number_name(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'))
+}
+
+fn cache_bg_chat_name(account_id: u64, jid: &str, name: &str) {
+    let trimmed = name.trim();
+    if jid.trim().is_empty() || is_raw_number_name(trimmed) {
+        return;
+    }
+    let norm = normalize_bg_jid(jid);
+    let slot = BG_NOTIFY_CONFIG.get_or_init(|| Mutex::new(BgNotifyConfig::default()));
+    if let Ok(mut guard) = slot.lock() {
+        guard
+            .chat_names_by_jid
+            .insert((account_id, norm), trimmed.to_owned());
+    }
+}
+
+fn cache_bg_contact_name(account_id: u64, jid: &str, alt_jid: Option<&str>, name: &str) {
+    let trimmed = name.trim();
+    if is_raw_number_name(trimmed) {
+        return;
+    }
+    let slot = BG_NOTIFY_CONFIG.get_or_init(|| Mutex::new(BgNotifyConfig::default()));
+    if let Ok(mut guard) = slot.lock() {
+        if !jid.trim().is_empty() {
+            guard
+                .contact_names_by_jid
+                .insert((account_id, normalize_bg_jid(jid)), trimmed.to_owned());
+        }
+        if let Some(aj) = alt_jid.filter(|s| !s.trim().is_empty()) {
+            guard
+                .contact_names_by_jid
+                .insert((account_id, normalize_bg_jid(aj)), trimmed.to_owned());
+        }
+    }
+}
+
+pub(crate) fn resolve_bg_notification_names(
+    cfg: &BgNotifyConfig,
+    account_id: u64,
+    chat_jid: &str,
+    alt_jid: Option<&str>,
+    is_group: bool,
+    sender_jid: &str,
+    sender_alt_jid: Option<&str>,
+    fallback_chat_name: &str,
+    fallback_sender: &str,
+) -> (Option<String>, String) {
+    let norm_sender = normalize_bg_jid(sender_jid);
+    let norm_sender_alt = sender_alt_jid.map(normalize_bg_jid);
+    let resolved_sender = cfg
+        .contact_names_by_jid
+        .get(&(account_id, norm_sender.clone()))
+        .or_else(|| {
+            norm_sender_alt
+                .as_ref()
+                .and_then(|a| cfg.contact_names_by_jid.get(&(account_id, a.clone())))
+        })
+        .or_else(|| cfg.chat_names_by_jid.get(&(account_id, norm_sender)))
+        .or_else(|| {
+            norm_sender_alt
+                .as_ref()
+                .and_then(|a| cfg.chat_names_by_jid.get(&(account_id, a.clone())))
+        })
+        .cloned()
+        .unwrap_or_else(|| fallback_sender.to_owned());
+
+    let norm_chat = normalize_bg_jid(chat_jid);
+    let norm_alt = alt_jid.map(normalize_bg_jid);
+    let cached_chat = cfg
+        .chat_names_by_jid
+        .get(&(account_id, norm_chat.clone()))
+        .or_else(|| {
+            norm_alt
+                .as_ref()
+                .and_then(|a| cfg.chat_names_by_jid.get(&(account_id, a.clone())))
+        })
+        .filter(|n| !is_raw_number_name(n))
+        .cloned();
+
+    let resolved_chat = if let Some(name) = cached_chat {
+        Some(name)
+    } else if !is_group {
+        cfg.contact_names_by_jid
+            .get(&(account_id, norm_chat))
+            .or_else(|| {
+                norm_alt
+                    .as_ref()
+                    .and_then(|a| cfg.contact_names_by_jid.get(&(account_id, a.clone())))
+            })
+            .cloned()
+            .or_else(|| Some(fallback_chat_name.to_owned()))
+    } else if !is_raw_number_name(fallback_chat_name) {
+        Some(fallback_chat_name.to_owned())
+    } else {
+        None
+    };
+
+    (resolved_chat, resolved_sender)
+}
+
+fn dispatch_bg_os_notification(
+    account_id: u64,
+    chat_id: u64,
+    chat_jid: &str,
+    title: String,
+    body: String,
+) {
+    #[cfg(target_os = "android")]
+    crate::android_bridge::android_notify_chat_message(
+        account_id, chat_id, chat_jid, &title, &body,
+    );
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (account_id, chat_id, chat_jid);
+        crate::desktop_services::send_os_notification(title, body);
+    }
 }
 
 fn epoch_millis_now() -> u64 {
@@ -661,54 +824,107 @@ pub fn is_ui_backgrounded() -> bool {
 pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
     let mut chat_ids_by_jid = HashMap::new();
     let mut muted_chat_jids = HashSet::new();
+    let mut chat_names_by_jid = HashMap::new();
+    let mut contact_names_by_jid = HashMap::new();
     for acc in accounts {
         for chat in &acc.chats {
+            let disp = chat.display_name().trim();
+            let valid_disp = (!is_raw_number_name(disp)).then(|| disp.to_owned());
             if let Some(j) = &chat.wa_jid {
-                chat_ids_by_jid.insert((acc.id, j.clone()), chat.id);
+                let nj = normalize_bg_jid(j);
+                chat_ids_by_jid.insert((acc.id, nj.clone()), chat.id);
                 if chat.muted {
-                    muted_chat_jids.insert((acc.id, j.clone()));
+                    muted_chat_jids.insert((acc.id, nj.clone()));
+                }
+                if let Some(ref name) = valid_disp {
+                    chat_names_by_jid.insert((acc.id, nj), name.clone());
                 }
             }
             if let Some(aj) = &chat.alt_jid {
-                chat_ids_by_jid.insert((acc.id, aj.clone()), chat.id);
+                let naj = normalize_bg_jid(aj);
+                chat_ids_by_jid.insert((acc.id, naj.clone()), chat.id);
                 if chat.muted {
-                    muted_chat_jids.insert((acc.id, aj.clone()));
+                    muted_chat_jids.insert((acc.id, naj.clone()));
+                }
+                if let Some(ref name) = valid_disp {
+                    chat_names_by_jid.insert((acc.id, naj), name.clone());
                 }
             }
         }
-        for (lid, pn) in &acc.lid_pn_map {
-            if let Some(&cid) = chat_ids_by_jid
-                .get(&(acc.id, pn.clone()))
-                .or_else(|| chat_ids_by_jid.get(&(acc.id, lid.clone())))
-            {
-                chat_ids_by_jid.entry((acc.id, lid.clone())).or_insert(cid);
-                chat_ids_by_jid.entry((acc.id, pn.clone())).or_insert(cid);
+        for (k, v) in &acc.contact_names {
+            let vt = v.trim();
+            if !is_raw_number_name(vt) {
+                contact_names_by_jid.insert((acc.id, normalize_bg_jid(k)), vt.to_owned());
             }
-            if muted_chat_jids.contains(&(acc.id, pn.clone()))
-                || muted_chat_jids.contains(&(acc.id, lid.clone()))
+        }
+        for (lid, pn) in &acc.lid_pn_map {
+            let nlid = normalize_bg_jid(lid);
+            let npn = normalize_bg_jid(pn);
+            if let Some(&cid) = chat_ids_by_jid
+                .get(&(acc.id, npn.clone()))
+                .or_else(|| chat_ids_by_jid.get(&(acc.id, nlid.clone())))
             {
-                muted_chat_jids.insert((acc.id, lid.clone()));
-                muted_chat_jids.insert((acc.id, pn.clone()));
+                chat_ids_by_jid.entry((acc.id, nlid.clone())).or_insert(cid);
+                chat_ids_by_jid.entry((acc.id, npn.clone())).or_insert(cid);
+            }
+            if muted_chat_jids.contains(&(acc.id, npn.clone()))
+                || muted_chat_jids.contains(&(acc.id, nlid.clone()))
+            {
+                muted_chat_jids.insert((acc.id, nlid.clone()));
+                muted_chat_jids.insert((acc.id, npn.clone()));
+            }
+            if let Some(cname) = chat_names_by_jid
+                .get(&(acc.id, npn.clone()))
+                .or_else(|| chat_names_by_jid.get(&(acc.id, nlid.clone())))
+                .cloned()
+            {
+                chat_names_by_jid
+                    .entry((acc.id, nlid.clone()))
+                    .or_insert_with(|| cname.clone());
+                chat_names_by_jid
+                    .entry((acc.id, npn.clone()))
+                    .or_insert(cname);
+            }
+            if let Some(pname) = contact_names_by_jid
+                .get(&(acc.id, npn.clone()))
+                .or_else(|| contact_names_by_jid.get(&(acc.id, nlid.clone())))
+                .cloned()
+            {
+                contact_names_by_jid
+                    .entry((acc.id, nlid))
+                    .or_insert_with(|| pname.clone());
+                contact_names_by_jid.entry((acc.id, npn)).or_insert(pname);
             }
         }
     }
-    let cfg = BgNotifyConfig {
-        enabled: settings.notifications_enabled,
-        show_name: settings.notify_show_name,
-        show_preview: settings.notify_show_preview,
-        global_mute: settings.global_mute,
-        mute_groups_only: settings.mute_groups_only,
-        quiet_hours_enabled: settings.quiet_hours_enabled,
-        quiet_hours_start: settings.quiet_hours_start.clone(),
-        quiet_hours_end: settings.quiet_hours_end.clone(),
-        account_names: accounts.iter().map(|a| (a.id, a.name.clone())).collect(),
-        muted_accounts: accounts.iter().filter(|a| a.muted).map(|a| a.id).collect(),
-        muted_chat_jids,
-        chat_ids_by_jid,
-    };
     let slot = BG_NOTIFY_CONFIG.get_or_init(|| Mutex::new(BgNotifyConfig::default()));
     if let Ok(mut guard) = slot.lock() {
-        *guard = cfg;
+        for (k, v) in &guard.chat_names_by_jid {
+            chat_names_by_jid
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &guard.contact_names_by_jid {
+            contact_names_by_jid
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        *guard = BgNotifyConfig {
+            enabled: settings.notifications_enabled,
+            show_name: settings.notify_show_name,
+            show_preview: settings.notify_show_preview,
+            global_mute: settings.global_mute,
+            mute_groups_only: settings.mute_groups_only,
+            quiet_hours_enabled: settings.quiet_hours_enabled,
+            quiet_hours_start: settings.quiet_hours_start.clone(),
+            quiet_hours_end: settings.quiet_hours_end.clone(),
+            account_names: accounts.iter().map(|a| (a.id, a.name.clone())).collect(),
+            muted_accounts: accounts.iter().filter(|a| a.muted).map(|a| a.id).collect(),
+            muted_chat_jids,
+            chat_ids_by_jid,
+            chat_names_by_jid,
+            contact_names_by_jid,
+        };
     }
 }
 
@@ -735,8 +951,11 @@ pub(crate) fn should_send_bg_notification(
     }
     if cfg
         .muted_chat_jids
-        .contains(&(account_id, chat_jid.to_owned()))
-        || alt_jid.is_some_and(|aj| cfg.muted_chat_jids.contains(&(account_id, aj.to_owned())))
+        .contains(&(account_id, normalize_bg_jid(chat_jid)))
+        || alt_jid.is_some_and(|aj| {
+            cfg.muted_chat_jids
+                .contains(&(account_id, normalize_bg_jid(aj)))
+        })
     {
         return false;
     }
@@ -1073,6 +1292,10 @@ impl LiveManager {
                                                                     poll: None,
                                                                     delivered_by: Vec::new(),
                                                                     read_by: Vec::new(),
+                                                                    played_by: Vec::new(),
+                                                                    delivered_at: HashMap::new(),
+                                                                    read_at: HashMap::new(),
+                                                                    played_at: HashMap::new(),
                                                                     reactions: Vec::new(),
                                                                 }),
                                                             });
@@ -1585,12 +1808,16 @@ impl LiveManager {
                                         // and member counts immediately.
                                         if let Ok(groups) = client.groups().list_participating().await {
                                             for g in groups {
+                                                let gjid = g.id.to_non_ad().to_string();
+                                                if let Some(ref subj) = g.subject {
+                                                    cache_bg_chat_name(account_id, &gjid, subj);
+                                                }
                                                 emit(
                                                     &tx,
                                                     &wk,
                                                     LiveEvent::ContactDetails {
                                                         account_id,
-                                                        jid: g.id.to_string(),
+                                                        jid: gjid,
                                                         pn_jid: None,
                                                         lid_jid: None,
                                                         display_name: g.subject,
@@ -1601,6 +1828,78 @@ impl LiveManager {
                                                     },
                                                 );
                                             }
+                                        }
+
+                                        if let Ok(priv_settings) =
+                                            client.fetch_privacy_settings().await
+                                        {
+                                            use whatsapp_rust::wacore::iq::privacy::{
+                                                PrivacyCategory, PrivacyValue,
+                                            };
+                                            let enabled = !matches!(
+                                                priv_settings
+                                                    .get_value(&PrivacyCategory::ReadReceipts),
+                                                Some(PrivacyValue::None)
+                                            );
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::ServerReadReceiptsState {
+                                                    account_id,
+                                                    enabled,
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SyncServerReadReceipts {
+                                account_id,
+                                ensure_enabled,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        use whatsapp_rust::wacore::iq::privacy::{
+                                            PrivacyCategory, PrivacyValue,
+                                        };
+                                        if let Ok(settings) =
+                                            client.fetch_privacy_settings().await
+                                        {
+                                            let mut enabled = !matches!(
+                                                settings.get_value(&PrivacyCategory::ReadReceipts),
+                                                Some(PrivacyValue::None)
+                                            );
+                                            if !enabled && ensure_enabled {
+                                                if client
+                                                    .set_privacy_setting(
+                                                        PrivacyCategory::ReadReceipts,
+                                                        PrivacyValue::All,
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    enabled = true;
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::Log {
+                                                            level: "INFO",
+                                                            message: "Enabled WhatsApp server read receipts so you can see others' colored ticks.".to_owned(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::ServerReadReceiptsState {
+                                                    account_id,
+                                                    enabled,
+                                                },
+                                            );
                                         }
                                     });
                                 }
@@ -1703,6 +2002,9 @@ impl LiveManager {
 
                                         if is_group {
                                             if let Ok(meta) = client.groups().fetch_metadata(&parsed).await {
+                                                if let Some(ref subj) = meta.subject {
+                                                    cache_bg_chat_name(account_id, &jid, subj);
+                                                }
                                                 let count = meta.participants.len() as u32;
                                                 let lookup_jids: Vec<Jid> = meta
                                                     .participants
@@ -2536,18 +2838,24 @@ impl LiveManager {
                                         let mut opts = GroupCreateOptions::new(subject.clone());
                                         opts.participants = p_opts;
                                         match client.groups().create_group(opts).await {
-                                            Ok(created) => emit(
-                                                &tx,
-                                                &wk,
-                                                LiveEvent::GroupCreated {
-                                                    account_id,
-                                                    group_jid: created.metadata.id.to_string(),
-                                                    subject: created
-                                                        .metadata
-                                                        .subject
-                                                        .unwrap_or_else(|| subject.clone()),
-                                                },
-                                            ),
+                                            Ok(created) => {
+                                                let gjid =
+                                                    created.metadata.id.to_non_ad().to_string();
+                                                let final_subj = created
+                                                    .metadata
+                                                    .subject
+                                                    .unwrap_or_else(|| subject.clone());
+                                                cache_bg_chat_name(account_id, &gjid, &final_subj);
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupCreated {
+                                                        account_id,
+                                                        group_jid: created.metadata.id.to_string(),
+                                                        subject: final_subj,
+                                                    },
+                                                );
+                                            }
                                             Err(err) => emit(
                                                 &tx,
                                                 &wk,
@@ -2593,13 +2901,21 @@ impl LiveManager {
                                         };
                                         match op {
                                             GroupAdminOp::SetSubject(subj) => {
+                                                let cached_subj = subj.clone();
                                                 let msg = match GroupSubject::new(subj) {
                                                     Ok(gs) => match client
                                                         .groups()
                                                         .set_subject(gjid.clone(), gs)
                                                         .await
                                                     {
-                                                        Ok(()) => "Group name updated.".to_owned(),
+                                                        Ok(()) => {
+                                                            cache_bg_chat_name(
+                                                                account_id,
+                                                                &group_jid,
+                                                                &cached_subj,
+                                                            );
+                                                            "Group name updated.".to_owned()
+                                                        }
                                                         Err(e) => {
                                                             format!("Failed to rename group: {e}")
                                                         }
@@ -2899,6 +3215,103 @@ impl LiveManager {
                                     });
                                 }
                             }
+                            LiveCommand::PostBgGroupNotification {
+                                account_id,
+                                chat_jid,
+                                chat_id,
+                                sender_name,
+                                acc_label,
+                                show_name,
+                                body,
+                            } => {
+                                let norm_jid = normalize_bg_jid(&chat_jid);
+                                let cached = BG_NOTIFY_CONFIG
+                                    .get()
+                                    .and_then(|m| m.lock().ok())
+                                    .and_then(|g| {
+                                        g.chat_names_by_jid
+                                            .get(&(account_id, norm_jid))
+                                            .cloned()
+                                    });
+                                if let Some(group_name) = cached {
+                                    let title = if show_name {
+                                        format!("{sender_name} · {group_name} · {acc_label}")
+                                    } else {
+                                        format!("OnyxHub · {acc_label}")
+                                    };
+                                    dispatch_bg_os_notification(
+                                        account_id, chat_id, &chat_jid, title, body,
+                                    );
+                                } else if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let mut resolved_group: Option<String> = None;
+                                        if let Ok(parsed) = chat_jid.parse::<Jid>() {
+                                            if let Ok(Ok(meta)) = tokio::time::timeout(
+                                                std::time::Duration::from_secs(4),
+                                                client.groups().fetch_metadata(&parsed),
+                                            )
+                                            .await
+                                            {
+                                                if let Some(subj) = meta
+                                                    .subject
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !is_raw_number_name(s))
+                                                    .map(ToOwned::to_owned)
+                                                {
+                                                    cache_bg_chat_name(
+                                                        account_id,
+                                                        &chat_jid,
+                                                        &subj,
+                                                    );
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::ContactDetails {
+                                                            account_id,
+                                                            jid: chat_jid.clone(),
+                                                            pn_jid: None,
+                                                            lid_jid: None,
+                                                            display_name: Some(subj.clone()),
+                                                            about: meta
+                                                                .description
+                                                                .filter(|s| !s.trim().is_empty()),
+                                                            is_business: false,
+                                                            participant_count: Some(
+                                                                meta.participants.len() as u32,
+                                                            ),
+                                                            participants: Vec::new(),
+                                                        },
+                                                    );
+                                                    resolved_group = Some(subj);
+                                                }
+                                            }
+                                        }
+                                        let group_label =
+                                            resolved_group.unwrap_or_else(|| "Group".to_owned());
+                                        let title = if show_name {
+                                            format!("{sender_name} · {group_label} · {acc_label}")
+                                        } else {
+                                            format!("OnyxHub · {acc_label}")
+                                        };
+                                        dispatch_bg_os_notification(
+                                            account_id, chat_id, &chat_jid, title, body,
+                                        );
+                                    });
+                                } else {
+                                    let title = if show_name {
+                                        format!("{sender_name} · Group · {acc_label}")
+                                    } else {
+                                        format!("OnyxHub · {acc_label}")
+                                    };
+                                    dispatch_bg_os_notification(
+                                        account_id, chat_id, &chat_jid, title, body,
+                                    );
+                                }
+                            }
                             LiveCommand::Disconnect { account_id } => {
                                 if let Some(sess) = sessions.remove(&account_id) {
                                     let _ = tokio::time::timeout(
@@ -3138,9 +3551,6 @@ pub fn dispatch_headless_mark_read(account_id: u64, chat_id: u64, chat_jid_fallb
     let Some(state) = crate::model::load_state() else {
         return false;
     };
-    if !state.settings.send_read_receipts {
-        return false;
-    }
     let chat_opt = state
         .accounts
         .iter()
@@ -3154,6 +3564,10 @@ pub fn dispatch_headless_mark_read(account_id: u64, chat_id: u64, chat_jid_fallb
                     .find(|c| c.wa_jid.as_deref() == Some(chat_jid_fallback))
             }
         });
+    let receipt_mode = chat_opt.map(|c| c.read_receipt_mode).unwrap_or_default();
+    if !receipt_mode.should_send(state.settings.send_read_receipts) {
+        return false;
+    }
     let Some(wa_jid) = chat_opt
         .and_then(|c| c.wa_jid.clone())
         .or_else(|| (!chat_jid_fallback.is_empty()).then_some(chat_jid_fallback.to_owned()))
@@ -3380,6 +3794,11 @@ impl EventHandler for BridgeEventHandler {
             Event::Connected(_) => {
                 self.connected
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                if is_ui_backgrounded() {
+                    let _ = self.cmd_tx.send(LiveCommand::SyncContactsAndGroups {
+                        account_id: self.account_id,
+                    });
+                }
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -3494,6 +3913,12 @@ impl EventHandler for BridgeEventHandler {
                             .unwrap_or_else(|| {
                                 friendly_jid_name(alt_jid.as_deref().unwrap_or(&jid))
                             });
+                        if !is_raw_number_name(&name) {
+                            cache_bg_chat_name(self.account_id, &jid, &name);
+                            if let Some(aj) = alt_jid.as_deref() {
+                                cache_bg_chat_name(self.account_id, aj, &name);
+                            }
+                        }
 
                         // Parse ALL messages in the conversation FIRST, then sort chronologically
                         // and keep the newest 80. WhatsApp HistorySync often delivers messages
@@ -3553,9 +3978,16 @@ impl EventHandler for BridgeEventHandler {
                                     .map(ToOwned::to_owned)
                                     .unwrap_or_else(|| name.clone())
                             };
+                            let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
+                            let is_voice = extracted.voice_note.is_some();
                             let mut delivered_by: Vec<String> = Vec::new();
                             let mut read_by: Vec<String> = Vec::new();
+                            let mut played_by: Vec<String> = Vec::new();
+                            let mut delivered_at: HashMap<String, i64> = HashMap::new();
+                            let mut read_at: HashMap<String, i64> = HashMap::new();
+                            let mut played_at: HashMap<String, i64> = HashMap::new();
                             let mut total_ur_users: usize = 0;
+                            let mut any_unplayed_ur = false;
                             let mut any_unread_ur = false;
                             let mut any_undelivered_ur = false;
                             if outgoing {
@@ -3572,23 +4004,47 @@ impl EventHandler for BridgeEventHandler {
                                     if seen_ur.insert(norm.clone()) {
                                         total_ur_users += 1;
                                     }
-                                    let is_read = ur.read_timestamp.unwrap_or(0) > 0
-                                        || ur.played_timestamp.unwrap_or(0) > 0;
+                                    let played_ts = ur.played_timestamp.unwrap_or(0);
+                                    let read_ts = ur.read_timestamp.unwrap_or(0);
+                                    let deliv_ts = ur.receipt_timestamp.unwrap_or(0);
+                                    let is_played = is_voice && played_ts > 0;
+                                    let is_read = is_played || read_ts > 0;
                                     let is_deliv = is_read
-                                        || ur.receipt_timestamp.unwrap_or(0) > 0
+                                        || deliv_ts > 0
                                         || !ur.delivered_device_jid.is_empty();
+                                    if is_played {
+                                        if !played_by.contains(&norm) {
+                                            played_by.push(norm.clone());
+                                        }
+                                        if played_ts > 0 {
+                                            played_at.entry(norm.clone()).or_insert(played_ts);
+                                        }
+                                    } else {
+                                        any_unplayed_ur = true;
+                                    }
                                     if is_read {
                                         if !read_by.contains(&norm) {
                                             read_by.push(norm.clone());
                                         }
+                                        let rt = if read_ts > 0 { read_ts } else { played_ts };
+                                        if rt > 0 {
+                                            read_at.entry(norm.clone()).or_insert(rt);
+                                        }
                                         if !delivered_by.contains(&norm) {
-                                            delivered_by.push(norm);
+                                            delivered_by.push(norm.clone());
+                                        }
+                                        let dt = if deliv_ts > 0 { deliv_ts } else { rt };
+                                        if dt > 0 {
+                                            delivered_at.entry(norm).or_insert(dt);
                                         }
                                     } else {
                                         any_unread_ur = true;
                                         if is_deliv {
                                             if !delivered_by.contains(&norm) {
-                                                delivered_by.push(norm);
+                                                delivered_by.push(norm.clone());
+                                            }
+                                            if deliv_ts > 0 {
+                                                delivered_at.entry(norm).or_insert(deliv_ts);
                                             }
                                         } else {
                                             any_undelivered_ur = true;
@@ -3597,6 +4053,9 @@ impl EventHandler for BridgeEventHandler {
                                 }
                             }
                             let raw_proto_status = match info.status {
+                                Some(wa::web_message_info::Status::PLAYED) if is_voice => {
+                                    DeliveryStatus::Played
+                                }
                                 Some(wa::web_message_info::Status::READ)
                                 | Some(wa::web_message_info::Status::PLAYED) => {
                                     DeliveryStatus::Read
@@ -3607,10 +4066,13 @@ impl EventHandler for BridgeEventHandler {
                                 _ => DeliveryStatus::Sent,
                             };
                             // For historical group messages that include per-user receipts, derive
-                            // the exact Sent/Delivered/Read state from those receipts so partial
+                            // the exact Sent/Delivered/Read/Played state from those receipts so partial
                             // group reads never falsely show blue ticks and complete reads do.
                             let status = if is_group && outgoing && total_ur_users > 0 {
-                                if !any_unread_ur && read_by.len() >= total_ur_users {
+                                if is_voice && !any_unplayed_ur && played_by.len() >= total_ur_users
+                                {
+                                    DeliveryStatus::Played
+                                } else if !any_unread_ur && read_by.len() >= total_ur_users {
                                     DeliveryStatus::Read
                                 } else if !any_undelivered_ur
                                     && delivered_by.len() >= total_ur_users
@@ -3623,7 +4085,6 @@ impl EventHandler for BridgeEventHandler {
                                 raw_proto_status
                             };
                             let (time_label, _) = format_unix_ts(ts);
-                            let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
                             let reply_to = extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
                             let (location, contact_card, mut poll) = extract_wa_rich_cards(wa_msg);
                             if let Some(ref mut sp) = poll {
@@ -3682,6 +4143,10 @@ impl EventHandler for BridgeEventHandler {
                                 poll,
                                 delivered_by,
                                 read_by,
+                                played_by,
+                                delivered_at,
+                                read_at,
+                                played_at,
                                 reactions,
                             });
                         }
@@ -3733,6 +4198,11 @@ impl EventHandler for BridgeEventHandler {
                 } else {
                     u.action.lid_jid.clone().filter(|s| !s.is_empty())
                 };
+                let full_name = u.action.full_name.clone().filter(|s| !s.trim().is_empty());
+                let first_name = u.action.first_name.clone().filter(|s| !s.trim().is_empty());
+                if let Some(best) = full_name.as_deref().or(first_name.as_deref()) {
+                    cache_bg_contact_name(self.account_id, &jid, alt_jid.as_deref(), best);
+                }
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -3740,8 +4210,8 @@ impl EventHandler for BridgeEventHandler {
                         account_id: self.account_id,
                         jid,
                         alt_jid,
-                        full_name: u.action.full_name.clone().filter(|s| !s.trim().is_empty()),
-                        first_name: u.action.first_name.clone().filter(|s| !s.trim().is_empty()),
+                        full_name,
+                        first_name,
                     },
                 );
             }
@@ -3928,7 +4398,7 @@ impl EventHandler for BridgeEventHandler {
                                             &self.waker,
                                             LiveEvent::PollVotesUpdated {
                                                 account_id: self.account_id,
-                                                chat_jid: chat_jid.clone(),
+                                                chat_jid,
                                                 poll_msg_id: poll_id,
                                                 voter_jid: if outgoing {
                                                     "me".to_owned()
@@ -3962,8 +4432,8 @@ impl EventHandler for BridgeEventHandler {
                                                 &self.waker,
                                                 LiveEvent::MessageEdited {
                                                     account_id: self.account_id,
-                                                    chat_jid: chat_jid.clone(),
-                                                    alt_jid: alt_jid.clone(),
+                                                    chat_jid,
+                                                    alt_jid,
                                                     target_wa_id: target_id,
                                                     new_body,
                                                 },
@@ -3984,8 +4454,8 @@ impl EventHandler for BridgeEventHandler {
                                         &self.waker,
                                         LiveEvent::MessageRevoked {
                                             account_id: self.account_id,
-                                            chat_jid: chat_jid.clone(),
-                                            alt_jid: alt_jid.clone(),
+                                            chat_jid,
+                                            alt_jid,
                                             target_wa_id: target_id,
                                         },
                                     );
@@ -4012,8 +4482,8 @@ impl EventHandler for BridgeEventHandler {
                                 &self.waker,
                                 LiveEvent::ReactionReceived {
                                     account_id: self.account_id,
-                                    chat_jid: chat_jid.clone(),
-                                    alt_jid: alt_jid.clone(),
+                                    chat_jid,
+                                    alt_jid,
                                     target_wa_id: target_id,
                                     emoji,
                                 },
@@ -4033,11 +4503,24 @@ impl EventHandler for BridgeEventHandler {
                     } else {
                         friendly_jid_name(&inbound.info.source.sender.to_non_ad().to_string())
                     };
-                    let chat_name = if !is_group && !outgoing && !push.is_empty() {
+                    let bg_cfg = BG_NOTIFY_CONFIG
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .map(|g| g.clone());
+                    let mut chat_name = if !is_group && !outgoing && !push.is_empty() {
                         push.to_owned()
                     } else {
                         friendly_jid_name(alt_jid.as_deref().unwrap_or(&chat_jid))
                     };
+                    if is_group {
+                        let norm_chat = normalize_bg_jid(&chat_jid);
+                        if let Some(cached) = bg_cfg
+                            .as_ref()
+                            .and_then(|g| g.chat_names_by_jid.get(&(self.account_id, norm_chat)))
+                        {
+                            chat_name = cached.clone();
+                        }
+                    }
                     let ts = inbound.info.timestamp.as_secs();
                     let (time_label, _) = format_unix_ts(ts);
                     let wa_id = inbound.info.id.to_string();
@@ -4108,6 +4591,10 @@ impl EventHandler for BridgeEventHandler {
                         poll,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        played_by: Vec::new(),
+                        delivered_at: HashMap::new(),
+                        read_at: HashMap::new(),
+                        played_at: HashMap::new(),
                         reactions: Vec::new(),
                     };
                     append_live_journal(JournalEvent::InboundMessage {
@@ -4122,11 +4609,7 @@ impl EventHandler for BridgeEventHandler {
                         && is_ui_backgrounded()
                         && chrono::Utc::now().timestamp() - live_msg.timestamp_secs <= 600
                     {
-                        let cfg = BG_NOTIFY_CONFIG
-                            .get()
-                            .and_then(|m| m.lock().ok())
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
+                        let cfg = bg_cfg.unwrap_or_default();
                         let now = Local::now();
                         let cur_mins = (now.hour() * 60 + now.minute()) as u16;
                         if should_send_bg_notification(
@@ -4143,16 +4626,30 @@ impl EventHandler for BridgeEventHandler {
                                 .get(&self.account_id)
                                 .cloned()
                                 .unwrap_or_else(|| "WhatsApp".to_owned());
-                            let sender_display = if is_group {
-                                format!("{} · {}", live_msg.sender, chat_name)
-                            } else {
-                                chat_name.clone()
-                            };
-                            let title = if cfg.show_name {
-                                format!("{sender_display} · {acc_label}")
-                            } else {
-                                format!("OnyxHub · {acc_label}")
-                            };
+                            let (resolved_chat_opt, resolved_sender) =
+                                resolve_bg_notification_names(
+                                    &cfg,
+                                    self.account_id,
+                                    &chat_jid,
+                                    alt_jid.as_deref(),
+                                    is_group,
+                                    live_msg.sender_jid.as_deref().unwrap_or(""),
+                                    live_msg.sender_alt_jid.as_deref(),
+                                    &chat_name,
+                                    &live_msg.sender,
+                                );
+                            let resolved_chat_id = cfg
+                                .chat_ids_by_jid
+                                .get(&(self.account_id, normalize_bg_jid(&chat_jid)))
+                                .copied()
+                                .or_else(|| {
+                                    alt_jid.as_ref().and_then(|aj| {
+                                        cfg.chat_ids_by_jid
+                                            .get(&(self.account_id, normalize_bg_jid(aj)))
+                                            .copied()
+                                    })
+                                })
+                                .unwrap_or(0);
                             let preview = if !live_msg.body.trim().is_empty() {
                                 live_msg.body.clone()
                             } else if let Some(cap) = &live_msg.media_caption {
@@ -4169,30 +4666,38 @@ impl EventHandler for BridgeEventHandler {
                             } else {
                                 "New message".to_owned()
                             };
-                            #[cfg(target_os = "android")]
-                            {
-                                let resolved_chat_id = cfg
-                                    .chat_ids_by_jid
-                                    .get(&(self.account_id, chat_jid.clone()))
-                                    .copied()
-                                    .or_else(|| {
-                                        alt_jid.as_ref().and_then(|aj| {
-                                            cfg.chat_ids_by_jid
-                                                .get(&(self.account_id, aj.clone()))
-                                                .copied()
-                                        })
-                                    })
-                                    .unwrap_or(0);
-                                crate::android_bridge::android_notify_chat_message(
+                            if is_group && resolved_chat_opt.is_none() {
+                                let _ = self.cmd_tx.send(LiveCommand::PostBgGroupNotification {
+                                    account_id: self.account_id,
+                                    chat_jid: chat_jid.clone(),
+                                    chat_id: resolved_chat_id,
+                                    sender_name: resolved_sender,
+                                    acc_label,
+                                    show_name: cfg.show_name,
+                                    body,
+                                });
+                            } else {
+                                let sender_display = if is_group {
+                                    format!(
+                                        "{resolved_sender} · {}",
+                                        resolved_chat_opt.unwrap_or_else(|| "Group".to_owned())
+                                    )
+                                } else {
+                                    resolved_chat_opt.unwrap_or_else(|| chat_name.clone())
+                                };
+                                let title = if cfg.show_name {
+                                    format!("{sender_display} · {acc_label}")
+                                } else {
+                                    format!("OnyxHub · {acc_label}")
+                                };
+                                dispatch_bg_os_notification(
                                     self.account_id,
                                     resolved_chat_id,
                                     &chat_jid,
-                                    &title,
-                                    &body,
+                                    title,
+                                    body,
                                 );
                             }
-                            #[cfg(not(target_os = "android"))]
-                            crate::desktop_services::send_os_notification(title, body);
                         }
                     }
                     emit(
@@ -4268,12 +4773,19 @@ impl EventHandler for BridgeEventHandler {
                     return;
                 }
                 let status = match r.r#type {
-                    ReceiptType::Read | ReceiptType::Played => Some(DeliveryStatus::Read),
+                    ReceiptType::Played => Some(DeliveryStatus::Played),
+                    ReceiptType::Read => Some(DeliveryStatus::Read),
                     ReceiptType::Delivered => Some(DeliveryStatus::Delivered),
                     ReceiptType::Sent | ReceiptType::Sender => Some(DeliveryStatus::Sent),
                     _ => None,
                 };
                 if let Some(status) = status {
+                    let raw_ts = r.timestamp.as_secs();
+                    let timestamp_secs = if raw_ts > 0 {
+                        raw_ts
+                    } else {
+                        chrono::Utc::now().timestamp()
+                    };
                     let chat_str = r.source.chat.to_non_ad().to_string();
                     let actor_str = r.source.sender.to_non_ad().to_string();
                     let actor_alt = r
@@ -4303,6 +4815,7 @@ impl EventHandler for BridgeEventHandler {
                             actor_alt_jid: actor_alt,
                             wa_ids: r.message_ids.iter().map(|s| s.to_string()).collect(),
                             status,
+                            timestamp_secs,
                         },
                     );
                 }
@@ -4402,6 +4915,34 @@ impl EventHandler for BridgeEventHandler {
                         cleared: true,
                     },
                 );
+            }
+            Event::GroupUpdate(gu) => {
+                if let whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
+                    subject,
+                    ..
+                } = gu.action.as_ref()
+                {
+                    let trimmed = subject.trim();
+                    if !trimmed.is_empty() {
+                        let gjid = gu.group_jid.to_non_ad().to_string();
+                        cache_bg_chat_name(self.account_id, &gjid, trimmed);
+                        emit(
+                            &self.evt_tx,
+                            &self.waker,
+                            LiveEvent::ContactDetails {
+                                account_id: self.account_id,
+                                jid: gjid,
+                                pn_jid: None,
+                                lid_jid: None,
+                                display_name: Some(trimmed.to_owned()),
+                                about: None,
+                                is_business: false,
+                                participant_count: None,
+                                participants: Vec::new(),
+                            },
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -5302,6 +5843,8 @@ mod bg_sync_tests {
             muted_accounts: HashSet::from([9]),
             muted_chat_jids: HashSet::from([(1, "muted@s.whatsapp.net".to_owned())]),
             chat_ids_by_jid: HashMap::new(),
+            chat_names_by_jid: HashMap::new(),
+            contact_names_by_jid: HashMap::new(),
         };
 
         // Allowed DM at 14:00
@@ -5385,5 +5928,154 @@ mod bg_sync_tests {
         record_bg_notified(&unique);
         assert!(take_bg_notified(&unique));
         assert!(!take_bg_notified(&unique));
+    }
+
+    #[test]
+    fn bg_notification_resolves_group_name_nickname_and_sender() {
+        use crate::model::Chat;
+        let aid = 9901;
+        let settings = AppSettings::default();
+        let mut group_chat = Chat {
+            id: 42,
+            wa_jid: Some("120363000000123456@g.us".to_owned()),
+            alt_jid: None,
+            name: "Family Group".to_owned(),
+            nickname: None,
+            initials: "FG".to_owned(),
+            phone: String::new(),
+            subtitle: "Group chat".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: true,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 0,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mut raw_group = group_chat.clone();
+        raw_group.id = 43;
+        raw_group.wa_jid = Some("120363999999999999@g.us".to_owned());
+        raw_group.name = "+120363999999999999".to_owned();
+
+        let mut nick_group = group_chat.clone();
+        nick_group.id = 44;
+        nick_group.wa_jid = Some("120363111111111111@g.us".to_owned());
+        nick_group.name = "Work Team".to_owned();
+        nick_group.nickname = Some("Work".to_owned());
+        group_chat.name = "Family".to_owned();
+
+        let acc = Account {
+            id: aid,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            live_synced: true,
+            phone: String::new(),
+            notify_sound: crate::model::NotificationTone::Default,
+            chats: vec![group_chat, raw_group, nick_group],
+            active_chat_id: None,
+            contact_names: HashMap::from([
+                ("905551112233@s.whatsapp.net".to_owned(), "Alice".to_owned()),
+            ]),
+            lid_pn_map: HashMap::from([(
+                "100000001@lid".to_owned(),
+                "905551112233@s.whatsapp.net".to_owned(),
+            )]),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+        };
+
+        // Live-cached group subject should survive sync_bg_notify_config when persisted chat still has raw number.
+        cache_bg_chat_name(aid, "120363999999999999@g.us", "Weekend Plan");
+        sync_bg_notify_config(&settings, &[acc]);
+
+        let cfg = BG_NOTIFY_CONFIG
+            .get()
+            .expect("config initialized")
+            .lock()
+            .expect("config lock")
+            .clone();
+
+        // Group subject resolved from synced chat + sender resolved via LID->PN contact_names map.
+        let (gname, sname) = resolve_bg_notification_names(
+            &cfg,
+            aid,
+            "120363000000123456@g.us",
+            None,
+            true,
+            "100000001:4@lid",
+            None,
+            "+120363000000123456",
+            "+100000001",
+        );
+        assert_eq!(gname.as_deref(), Some("Family"));
+        assert_eq!(sname, "Alice");
+
+        // Nickname preferred over original group subject.
+        let (nick_name, _) = resolve_bg_notification_names(
+            &cfg,
+            aid,
+            "120363111111111111@g.us",
+            None,
+            true,
+            "100000001@lid",
+            None,
+            "+120363111111111111",
+            "Alice",
+        );
+        assert_eq!(nick_name.as_deref(), Some("Work"));
+
+        // Live-cached group name preserved even when persisted Chat.name is still a raw number.
+        let (preserved, _) = resolve_bg_notification_names(
+            &cfg,
+            aid,
+            "120363999999999999@g.us",
+            None,
+            true,
+            "100000001@lid",
+            None,
+            "+120363999999999999",
+            "Alice",
+        );
+        assert_eq!(preserved.as_deref(), Some("Weekend Plan"));
+
+        // Unknown group with only raw numeric fallback returns None so caller fetches live metadata.
+        let (unknown_group, _) = resolve_bg_notification_names(
+            &cfg,
+            aid,
+            "120363777777777777@g.us",
+            None,
+            true,
+            "905551112233@s.whatsapp.net",
+            None,
+            "+120363777777777777",
+            "Bob",
+        );
+        assert_eq!(unknown_group, None);
     }
 }

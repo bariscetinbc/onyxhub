@@ -744,7 +744,7 @@ mod imp {
         }));
     }
 
-    pub fn acquire_pairing_wake_lock() {
+    fn acquire_pairing_wake_lock() {
         let Some(app) = get_android_app() else {
             return;
         };
@@ -808,7 +808,7 @@ mod imp {
         });
     }
 
-    pub fn release_pairing_wake_lock() {
+    fn release_pairing_wake_lock() {
         let Some(app) = get_android_app() else {
             return;
         };
@@ -1546,15 +1546,6 @@ mod imp {
         })
     }
 
-    /// Launches the local WhatsApp / WhatsApp Business app directly on the Java main thread.
-    pub fn open_whatsapp_directly() -> bool {
-        acquire_pairing_wake_lock();
-        run_on_activity_main_thread(|env, activity| {
-            let _ = start_pairing_keepalive_on_env(env, activity);
-            let _ = open_whatsapp_on_env(env, activity);
-        })
-    }
-
     /// Launches `url` in the appropriate Android app or system browser via `Intent.ACTION_VIEW`.
     pub fn open_url(url: &str) -> bool {
         let url = url.to_owned();
@@ -2154,10 +2145,6 @@ mod imp {
                 let cls_ref: &JClass<'_> = g.as_ref();
                 env.new_local_ref(cls_ref).ok()
             })
-    }
-
-    pub fn android_notify_message(title: &str, body: &str) {
-        android_notify_chat_message(0, 0, "", title, body);
     }
 
     pub fn android_notify_chat_message(
@@ -2843,11 +2830,6 @@ mod imp {
     pub fn open_url(_url: &str) -> bool {
         false
     }
-    pub fn open_whatsapp_directly() -> bool {
-        false
-    }
-    pub fn acquire_pairing_wake_lock() {}
-    pub fn release_pairing_wake_lock() {}
     pub fn start_pairing_keepalive() {}
     pub fn stop_pairing_keepalive() {}
     pub fn android_audio_play(_path: &str, _start_secs: f32, _speed: f32) -> bool {
@@ -2865,7 +2847,6 @@ mod imp {
         false
     }
     pub fn android_record_cancel() {}
-    pub fn android_notify_message(_title: &str, _body: &str) {}
     pub fn android_play_send_sound() {}
     pub fn android_play_incoming_sound() {}
     pub fn android_notify_chat_message(
@@ -3061,10 +3042,10 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnActivi
 #[cfg(target_os = "android")]
 pub use imp::{init, is_activity_destroying, set_activity_waker};
 pub use imp::{
-    acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
-    android_background_is_running, android_biometric_available, android_cancel_biometric_unlock,
+    android_audio_is_playing, android_audio_play, android_audio_stop, android_background_is_running,
+    android_biometric_available, android_cancel_biometric_unlock,
     android_has_notification_permission, android_install_apk,
-    android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
+    android_is_ignoring_battery_optimizations, android_notify_chat_message,
     android_open_app_battery_settings, android_open_local_file, android_play_incoming_sound,
     android_play_send_sound, android_record_cancel, android_record_start, android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
@@ -3072,10 +3053,9 @@ pub use imp::{
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
     copy_to_clipboard, drain_android_notif_actions, drain_ime_events, ensure_keyboard_visible,
     install_android_system_fonts, is_insets_refresh_active, move_task_to_back, open_url,
-    open_whatsapp_directly, poll_android_incoming_share, register_egui_ctx,
-    release_pairing_wake_lock, render_emoji_rgba, safe_insets_dp, set_android_background_enabled,
-    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard,
-    sync_soft_keyboard_focus, take_android_biometric_unlocked,
+    poll_android_incoming_share, register_egui_ctx, render_emoji_rgba, safe_insets_dp,
+    set_android_background_enabled, start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text,
+    sync_soft_keyboard, sync_soft_keyboard_focus, take_android_biometric_unlocked,
 };
 
 #[cfg(test)]

@@ -26,14 +26,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         });
 }
 
-pub fn show_mobile_full(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    egui::CentralPanel::no_frame()
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
-        .show(ui, |ui| {
-            show_contents(app, ui, palette);
-        });
-}
-
 fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let unified = app.settings.unified_chat;
     let active_is_webapp = app
@@ -585,6 +577,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let mut toggle_unread: Option<(u64, u64)> = None;
     let mut toggle_folder: Option<(u64, u64, String)> = None;
     let mut open_split_chat: Option<(u64, u64)> = None;
+    let mut set_receipt_mode: Option<(u64, u64, crate::model::ReadReceiptMode)> = None;
 
     let query = app.chat_search.trim().to_lowercase();
     let active_chat_id = app.active_account().and_then(|a| a.active_chat_id);
@@ -1052,13 +1045,17 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 vec2(15.0, 12.0),
                                             );
                                             let (icon, col) = match st {
+                                                DeliveryStatus::Pending => {
+                                                    (Icon::Clock, palette.dim)
+                                                }
                                                 DeliveryStatus::Sent => {
                                                     (Icon::CheckSingle, palette.secondary)
                                                 }
                                                 DeliveryStatus::Delivered => {
                                                     (Icon::CheckDouble, palette.secondary)
                                                 }
-                                                DeliveryStatus::Read => {
+                                                DeliveryStatus::Read
+                                                | DeliveryStatus::Played => {
                                                     (Icon::CheckDouble, palette.read)
                                                 }
                                             };
@@ -1223,6 +1220,27 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             }
                                         });
                                     }
+                                    let cur_receipt_mode = c.read_receipt_mode;
+                                    ui.menu_button("Read ticks…", |ui| {
+                                        use crate::model::ReadReceiptMode;
+                                        for (mode, lbl) in [
+                                            (ReadReceiptMode::Default, "Default (use global)"),
+                                            (ReadReceiptMode::AlwaysSend, "Always Blue ticks"),
+                                            (ReadReceiptMode::NeverSend, "Gray ticks only"),
+                                        ] {
+                                            let active = cur_receipt_mode == mode;
+                                            let btn_lbl = if active {
+                                                format!("[x] {lbl}")
+                                            } else {
+                                                format!("[ ] {lbl}")
+                                            };
+                                            if ui.button(btn_lbl).clicked() {
+                                                set_receipt_mode =
+                                                    Some((row_account_id, c.id, mode));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                     if ui
                                         .button(if c.unread_count > 0 {
                                             "Mark as read"
@@ -1385,5 +1403,8 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     }
     if let Some((aid, id)) = open_split_chat {
         app.open_in_split_pane(aid, id);
+    }
+    if let Some((aid, id, mode)) = set_receipt_mode {
+        app.set_chat_read_receipt_mode(aid, id, mode);
     }
 }
