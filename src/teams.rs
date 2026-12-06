@@ -53,11 +53,22 @@ pub fn normalize_teams_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return default_teams_url();
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    let normalized = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         trimmed.to_owned()
     } else {
         format!("https://{trimmed}")
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "https://teams.microsoft.com"
+            | "https://teams.microsoft.com/"
+            | "https://teams.microsoft.com/v2"
+            | "https://teams.microsoft.com/v2/"
+    ) {
+        return default_teams_url();
     }
+    normalized
 }
 
 #[cfg(target_os = "linux")]
@@ -173,7 +184,7 @@ const DARK_INIT_JS: &str = r#"
       }
 
       var host = (location && location.hostname || '').toLowerCase();
-      if (host.indexOf('teams.microsoft.com') !== -1 || host.indexOf('teams.live.com') !== -1) {
+      if (host.indexOf('teams.cloud.microsoft') !== -1 || host.indexOf('teams.microsoft.com') !== -1 || host.indexOf('teams.live.com') !== -1) {
         var dismissTeamsCallError = function() {
           try {
             var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
@@ -1186,5 +1197,34 @@ mod tests {
             TeamsManager::build_web_init_script("body { color: 'white';\nfont-size: 15px; }");
         assert!(with_css.contains("onyxhub-custom-css"));
         assert!(with_css.contains("font-size: 15px;"));
+    }
+
+    #[test]
+    fn normalizes_legacy_teams_urls_to_cloud_microsoft() {
+        assert_eq!(normalize_teams_url(""), "https://teams.cloud.microsoft/");
+        assert_eq!(
+            normalize_teams_url("teams.microsoft.com"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.microsoft.com/"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.microsoft.com/v2/"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.cloud.microsoft/"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.live.com/v2/"),
+            "https://teams.live.com/v2/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://app.slack.com/client"),
+            "https://app.slack.com/client"
+        );
     }
 }

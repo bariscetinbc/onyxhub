@@ -2,6 +2,14 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.0.1
+
+### Microsoft Teams Android Login & Recovery Fix
+- **Automatic `teams.cloud.microsoft` Upgrade**: Automatically upgrades any saved legacy `teams.microsoft.com` URLs to `https://teams.cloud.microsoft/` and includes `teams.cloud.microsoft` in Teams call-dialog cleanup.
+- **Post-Login "Web Page Not Available" Fixes**: Kept OAuth sign-in popups alive when switching to Microsoft Authenticator (added Authenticator and Intune Company Portal `<queries>` in the Android manifest), flushed cookies on page finish, switched the WebView desktop User-Agent to Windows Chrome, intercepted Teams native-app `/dl/launcher/` traps and localhost redirects, and added automatic transient-error retries plus a dark OnyxHub recovery card with Reload/Return to Home actions.
+
+---
+
 ## v3.0.0
 
 ### WhatsApp-Style Ticks, Stealth Per-Chat Read Receipts, Group Notifications & Polish
