@@ -2,6 +2,17 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.5.2
+
+### Media Viewer, Sizing, Send Sound & Reliability Fixes
+- **Smooth Media Zoom & Swipe Gestures**: Added two-finger pinch-to-zoom, tap-centered double-tap zoom, live horizontal swipe-to-switch with adjacent photo preview and rubber-band damping, swipe-down to dismiss, cached lightbox galleries, viewport-culled filmstrips, and fixed mouse-wheel zoom over-shooting and zoom-out inertia skips.
+- **Responsive Sizing & Layout Polish**: Fixed desktop/mobile modal sheet margins, filmstrip bottom clipping, narrow-screen chat bubble clamping, inline portrait photo/sticker scaling, Contact Info media grid overflow, settings row overflow, floating monitor bounds, and offscreen picker clipping.
+- **Message-Sent Pop Sound**: Added a subtle outgoing message confirmation sound across desktop and Android (respecting device ringer mode) with a toggle and test button in Settings -> Notifications.
+- **Android Lifecycle & Reopen Reliability**: Added a clean relaunch trampoline and native event-loop guard to prevent crashes when reopening or backgrounding OnyxHub on Android, plus safe back-navigation handling.
+- **UI Glyph & Edge-Case Bug Fixes**: Replaced missing font symbols (`→`, `⌫`, `✓`, `○`, `↑`, `↓`) so no broken glyph boxes appear on desktop or Android, and hardened pairing-code and media-ID string slicing.
+
+---
+
 ## v2.5.1
 
 ### Reliability, Media, Gestures & Keyboard Polish

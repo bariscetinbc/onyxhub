@@ -189,6 +189,8 @@ pub struct AppSettings {
     pub notify_show_preview: bool,
     pub notify_hide_when_locked: bool,
     pub notification_sound: bool,
+    #[serde(default = "default_true")]
+    pub send_message_sound: bool,
     pub global_mute: bool,
     pub quiet_hours_enabled: bool,
     pub quiet_hours_start: String,
@@ -294,6 +296,7 @@ impl Default for AppSettings {
             notify_show_preview: true,
             notify_hide_when_locked: true,
             notification_sound: true,
+            send_message_sound: true,
             global_mute: false,
             quiet_hours_enabled: false,
             quiet_hours_start: "23:00".to_owned(),

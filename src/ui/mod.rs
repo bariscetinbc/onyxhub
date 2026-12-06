@@ -22,6 +22,12 @@ impl eframe::App for ObsidianApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "android")]
+        if crate::android_bridge::is_activity_destroying() {
+            self.flush_save_sync();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if self.screenshot_path.is_some() {
             if self.screenshot_saved.load(Ordering::SeqCst) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -48,6 +54,12 @@ impl eframe::App for ObsidianApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "android")]
+        if crate::android_bridge::is_activity_destroying() {
+            self.flush_save_sync();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         self.last_time_sec = ctx.input(|i| i.time);
         self.frames_drawn = self.frames_drawn.saturating_add(1);
         self.desired_webview = None;
@@ -288,39 +300,53 @@ impl eframe::App for ObsidianApp {
         // Main Workspace Area with smooth cubic-out menu & view transition animations
         let view_ease = self.anim_progress(&ctx, self.view_anim_start, 0.18);
         if is_mobile {
-            let in_chat = self.mobile_tab == MobileTab::Inbox && self.mobile_show_conversation;
-            if !in_chat {
-                mobile::show_bottom_nav(self, ui, &palette);
-            }
-            match self.mobile_tab {
-                MobileTab::Inbox => {
-                    if self.mobile_show_conversation {
-                        let is_webapp = self
-                            .active_account()
-                            .is_some_and(|a| a.provider.is_web_app());
-                        if is_webapp {
-                            teams::show(self, ui, &palette);
-                        } else {
-                            egui::CentralPanel::no_frame()
-                                .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
-                                .show(ui, |ui| {
-                                    ui.multiply_opacity(0.30 + 0.70 * view_ease);
-                                    conversation::show(self, ui, &palette);
-                                });
-                        }
-                    } else {
-                        mobile::show_inbox(self, ui, &palette);
-                    }
+            if self.lightbox_image.is_some() {
+                // Full-screen mobile lightbox covers 100% of the viewport; skip obscured chat/inbox UI
+                // so pinch-zoom, panning, and swiping run at full frame rate.
+                egui::CentralPanel::no_frame()
+                    .frame(
+                        Frame::new()
+                            .fill(egui::Color32::from_rgb(3, 5, 8))
+                            .inner_margin(Margin::ZERO),
+                    )
+                    .show(ui, |_| {});
+            } else {
+                let in_chat = self.mobile_tab == MobileTab::Inbox && self.mobile_show_conversation;
+                if !in_chat {
+                    mobile::show_bottom_nav(self, ui, &palette);
                 }
-                MobileTab::Starred => mobile::show_starred(self, ui, &palette),
-                MobileTab::Networks => mobile::show_networks(self, ui, &palette),
-                MobileTab::Settings => {
-                    egui::CentralPanel::no_frame()
-                        .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
-                        .show(ui, |ui| {
-                            ui.multiply_opacity(0.25 + 0.75 * view_ease);
-                            settings::show(self, ui, &palette);
-                        });
+                match self.mobile_tab {
+                    MobileTab::Inbox => {
+                        if self.mobile_show_conversation {
+                            let is_webapp = self
+                                .active_account()
+                                .is_some_and(|a| a.provider.is_web_app());
+                            if is_webapp {
+                                teams::show(self, ui, &palette);
+                            } else {
+                                egui::CentralPanel::no_frame()
+                                    .frame(
+                                        Frame::new().fill(palette.chat).inner_margin(Margin::ZERO),
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.multiply_opacity(0.30 + 0.70 * view_ease);
+                                        conversation::show(self, ui, &palette);
+                                    });
+                            }
+                        } else {
+                            mobile::show_inbox(self, ui, &palette);
+                        }
+                    }
+                    MobileTab::Starred => mobile::show_starred(self, ui, &palette),
+                    MobileTab::Networks => mobile::show_networks(self, ui, &palette),
+                    MobileTab::Settings => {
+                        egui::CentralPanel::no_frame()
+                            .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
+                            .show(ui, |ui| {
+                                ui.multiply_opacity(0.25 + 0.75 * view_ease);
+                                settings::show(self, ui, &palette);
+                            });
+                    }
                 }
             }
         } else {
@@ -775,6 +801,9 @@ fn perform_back_navigation(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile
 
 fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool) {
     if app.locked {
+        if is_mobile && ctx.input(|i| i.key_pressed(egui::Key::BrowserBack)) {
+            crate::android_bridge::move_task_to_back();
+        }
         return;
     }
     let (ctrl, alt, shift) = ctx.input(|i| {
@@ -874,7 +903,10 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool)
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
             if let Some(lb) = app.lightbox_image.as_mut() {
                 if !lb_is_video {
-                    lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
+                    let old_zoom = lb.zoom.clamp(1.0, crate::ui::modals::LB_MAX_ZOOM);
+                    let new_zoom = (old_zoom * 1.25).clamp(1.0, crate::ui::modals::LB_MAX_ZOOM);
+                    lb.pan = crate::ui::modals::lightbox_zoom_centered(old_zoom, new_zoom, lb.pan);
+                    lb.zoom = new_zoom;
                 }
             } else {
                 app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(150);
@@ -884,10 +916,15 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool)
         if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
             if let Some(lb) = app.lightbox_image.as_mut() {
                 if !lb_is_video {
-                    lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
-                    if lb.zoom <= 1.01 {
+                    let old_zoom = lb.zoom.clamp(1.0, crate::ui::modals::LB_MAX_ZOOM);
+                    let new_zoom = (old_zoom / 1.25).clamp(1.0, crate::ui::modals::LB_MAX_ZOOM);
+                    if new_zoom <= 1.01 {
                         lb.zoom = 1.0;
                         lb.pan = [0.0, 0.0];
+                    } else {
+                        lb.pan =
+                            crate::ui::modals::lightbox_zoom_centered(old_zoom, new_zoom, lb.pan);
+                        lb.zoom = new_zoom;
                     }
                 }
             } else {

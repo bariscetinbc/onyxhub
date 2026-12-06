@@ -153,6 +153,93 @@ mod imp {
         OnceLock::new();
     static ANDROID_MEDIA_RECORDER: OnceLock<Mutex<Option<Global<JObject<'static>>>>> =
         OnceLock::new();
+    static ACTIVITY_DESTROYING: AtomicBool = AtomicBool::new(false);
+    static DESTROY_WAKER: OnceLock<Mutex<Option<winit::platform::android::activity::AndroidAppWaker>>> =
+        OnceLock::new();
+    static SOUND_HELPER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+
+    pub fn set_activity_waker(waker: winit::platform::android::activity::AndroidAppWaker) {
+        *DESTROY_WAKER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(waker);
+    }
+
+    pub fn is_activity_destroying() -> bool {
+        ACTIVITY_DESTROYING.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_activity_destroying() {
+        ACTIVITY_DESTROYING.store(true, Ordering::Release);
+        if let Some(slot) = DESTROY_WAKER.get() {
+            if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                w.wake();
+            }
+        }
+    }
+
+    pub(crate) fn push_back_navigation() -> bool {
+        let Some(ctx) = get_egui_ctx() else {
+            return false;
+        };
+        ime_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(egui::Event::Key {
+                key: egui::Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        ctx.request_repaint();
+        true
+    }
+
+    pub fn android_play_send_sound() {
+        let Some(vm) = get_java_vm() else {
+            return;
+        };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let _ = (|| -> jni::errors::Result<()> {
+                let ctx = match cached_app_context(env) {
+                    Some(c) => c,
+                    None => {
+                        if let Some(app) = get_android_app() {
+                            let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+                            if !act_ptr.is_null() {
+                                let act = unsafe { JObject::from_raw(env, act_ptr) };
+                                cache_app_context_and_bg_class(env, &act, None);
+                                std::mem::forget(act);
+                            }
+                        }
+                        let Some(c) = cached_app_context(env) else {
+                            return Ok(());
+                        };
+                        c
+                    }
+                };
+                let Some(cls) = load_app_class(
+                    env,
+                    &ctx,
+                    &SOUND_HELPER_CLS,
+                    "org.obsidianchat.app.OnyxSoundHelper",
+                )?
+                else {
+                    return Ok(());
+                };
+                env.call_static_method(
+                    &cls,
+                    jni_str!("playSendSound"),
+                    jni_sig!("(Landroid/content/Context;)V"),
+                    &[JValue::Object(&ctx)],
+                )?;
+                Ok(())
+            })();
+            clear_if_exception(env);
+            Ok(())
+        });
+    }
 
     fn get_android_app() -> Option<AndroidApp> {
         ANDROID_APP
@@ -179,6 +266,7 @@ mod imp {
             .get_or_init(|| RwLock::new(None))
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+        ACTIVITY_DESTROYING.store(false, Ordering::Release);
 
         // Reset Activity-bound UI/IME state cleanly when NativeActivity is recreated
         // while OnyxBackgroundService kept the process alive.
@@ -409,13 +497,23 @@ mod imp {
             let ime_cls = env.cast_local::<JClass>(cls_obj)?;
 
             if !IME_NATIVE_REGISTERED.load(Ordering::Acquire) {
-                let methods = [unsafe {
-                    NativeMethod::from_raw_parts(
-                        jni_str!("nativeOnImeEvent"),
-                        jni_str!("(IIILjava/lang/String;)V"),
-                        android_ime_on_event as *mut std::ffi::c_void,
-                    )
-                }];
+                let methods = [
+                    unsafe {
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeOnImeEvent"),
+                            jni_str!("(IIILjava/lang/String;)V"),
+                            android_ime_on_event as *mut std::ffi::c_void,
+                        )
+                    },
+                    unsafe {
+                        NativeMethod::from_raw_parts(
+                            jni_str!("nativeOnInsetsChanged"),
+                            jni_str!("(Z)V"),
+                            super::Java_org_obsidianchat_app_OnyxImeView_nativeOnInsetsChanged
+                                as *mut std::ffi::c_void,
+                        )
+                    },
+                ];
                 unsafe {
                     env.register_native_methods(&ime_cls, &methods)?;
                 }
@@ -2664,6 +2762,7 @@ mod imp {
     }
     pub fn android_record_cancel() {}
     pub fn android_notify_message(_title: &str, _body: &str) {}
+    pub fn android_play_send_sound() {}
     pub fn android_notify_chat_message(
         _account_id: u64,
         _chat_id: u64,
@@ -2836,13 +2935,32 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxBiometricHelper_nativeOnBio
 }
 
 #[cfg(target_os = "android")]
-pub use imp::init;
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnBackPressed<'local>(
+    _unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+) -> jni::sys::jboolean {
+    imp::push_back_navigation()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnActivityDestroy<'local>(
+    _unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+) {
+    imp::mark_activity_destroying();
+}
+
+#[cfg(target_os = "android")]
+pub use imp::{init, is_activity_destroying, set_activity_waker};
 pub use imp::{
     acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
     android_background_is_running, android_biometric_available, android_cancel_biometric_unlock,
     android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
-    android_open_local_file, android_record_cancel, android_record_start, android_record_stop,
+    android_open_local_file, android_play_send_sound, android_record_cancel, android_record_start,
+    android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
     android_request_notification_permission, android_updates_dir, android_webview_close_all,
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,

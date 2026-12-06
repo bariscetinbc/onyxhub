@@ -445,9 +445,9 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ui.separator();
                                 if ui
                                     .button(if app.settings.privacy_blur {
-                                        "✓ Privacy Blur Mode"
+                                        "Privacy Blur Mode: On"
                                     } else {
-                                        "Privacy Blur Mode"
+                                        "Privacy Blur Mode: Off"
                                     })
                                     .clicked()
                                 {
@@ -649,7 +649,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width((avail_w - 26.0).max(160.0));
+                        ui.set_width((avail_w - 26.0).max(100.0));
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
@@ -1628,7 +1628,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                     let (_, safe_bottom) =
                         crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
-                    let sheet_w = (screen.width() - 16.0).clamp(260.0, 460.0);
+                    let sheet_w = (screen.width() - 16.0).min(460.0).max(200.0);
                     let mut close_sheet = false;
                     egui::Area::new(egui::Id::unique("mobile-chat-sheet-card"))
                         .order(egui::Order::Foreground)
@@ -1640,7 +1640,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .corner_radius(CornerRadius::same(22))
                                 .inner_margin(Margin::symmetric(16, 12))
                                 .show(ui, |ui| {
-                                    ui.set_width(sheet_w - 32.0);
+                                    ui.set_width((sheet_w - 34.0).max(160.0));
                                     ui.vertical_centered(|ui| {
                                         let (hr, _) =
                                             ui.allocate_exact_size(vec2(38.0, 6.0), Sense::hover());
@@ -1655,11 +1655,22 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     });
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&cname)
-                                                .size(17.5)
-                                                .strong()
-                                                .color(palette.text),
+                                        let title_w = (sheet_w - 90.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(title_w, 0.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(title_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&cname)
+                                                            .size(17.5)
+                                                            .strong()
+                                                            .color(palette.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1760,7 +1771,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             for f in &custom_folders_menu {
                                                 let has = folders.iter().any(|rf| rf == f);
                                                 let lbl = if has {
-                                                    format!("✓ {f}")
+                                                    format!("* {f}")
                                                 } else {
                                                     f.clone()
                                                 };
@@ -2032,10 +2043,10 @@ pub fn show_starred(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
-                                    ui.set_width((avail_w - 24.0).max(160.0));
+                                    ui.set_width((avail_w - 26.0).max(100.0));
                                     ui.horizontal(|ui| {
                                         ui.scope(|ui| {
-                                            ui.set_max_width((avail_w - 104.0).max(120.0));
+                                            ui.set_max_width((avail_w - 104.0).max(60.0));
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(format!(

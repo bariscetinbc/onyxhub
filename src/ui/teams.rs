@@ -54,8 +54,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let card_rect = egui::Rect::from_center_size(
                     canvas.center(),
                     vec2(
-                        (canvas.width() - 28.0).clamp(240.0, 440.0),
-                        (canvas.height() - 28.0).clamp(180.0, 260.0),
+                        (canvas.width() - 24.0).min(440.0).max(160.0),
+                        (canvas.height() - 24.0).min(260.0).max(140.0),
                     ),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {

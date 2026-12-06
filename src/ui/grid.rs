@@ -206,7 +206,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         1
                     };
                     let gap = 16.0;
-                    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
+                    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
 
                     egui::Grid::new("accounts-overview-grid")
                         .num_columns(cols)
@@ -227,7 +227,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     .corner_radius(CornerRadius::same(14))
                                     .inner_margin(Margin::same(16))
                                     .show(ui, |ui| {
-                                        let inner_w = (card_w - 32.0).max(180.0);
+                                        let inner_w = (card_w - 35.0).max(120.0);
                                         ui.set_width(inner_w);
                                         ui.set_max_width(inner_w);
                                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);

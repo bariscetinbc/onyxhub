@@ -12,10 +12,16 @@ pub mod ui;
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
+    static ANDROID_UI_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if ANDROID_UI_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     if let Some(dir) = android_app.internal_data_path() {
         model::set_android_data_dir(dir);
     }
     android_bridge::init(android_app.clone());
+    android_bridge::set_activity_waker(android_app.create_waker());
     let options = eframe::NativeOptions {
         android_app: Some(android_app),
         ..Default::default()

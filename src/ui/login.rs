@@ -34,9 +34,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             paint_vertical_gradient(ui, rect, top_col, palette.window);
 
             let card_width = if is_mobile {
-                (rect.width() - 20.0).clamp(260.0, 440.0)
+                (rect.width() - 20.0).min(440.0).max(180.0)
             } else {
-                (rect.width() - 32.0).clamp(320.0, 470.0)
+                (rect.width() - 32.0).min(470.0).max(220.0)
             };
             let pad_x: i8 = if is_mobile { 16 } else { 24 };
             let pad_y: i8 = if is_mobile { 14 } else { 18 };
@@ -66,7 +66,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                             })
                             .show(ui, |ui| {
-                                ui.set_width((card_width - (pad_x as f32) * 2.0).max(200.0));
+                                ui.set_width((card_width - (pad_x as f32) * 2.0 - 2.0).max(140.0));
                                 ui.vertical_centered(|ui| {
                                     ui.spacing_mut().item_spacing.y =
                                         if is_mobile { 5.0 } else { 6.0 };
@@ -178,8 +178,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         .strong()
                                                         .color(palette.text),
                                                 );
-                                                let qr_px =
-                                                    (rect.height() - 325.0).clamp(148.0, 204.0);
+                                                let qr_px = (rect.height() - 325.0)
+                                                    .clamp(132.0, 204.0)
+                                                    .min(
+                                                        (card_width - (pad_x as f32) * 2.0 - 24.0)
+                                                            .max(120.0),
+                                                    );
                                                 crate::ui::modals::render_qr_card_sized(
                                                     ui, qr_payload, qr_px,
                                                 );
@@ -188,7 +192,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                     palette,
                                                     &[
                                                         "Open WhatsApp on your phone",
-                                                        "Go to Settings (or Menu) → Linked devices",
+                                                        "Go to Settings (or Menu) > Linked devices",
                                                         "Tap Link a device and scan this QR code",
                                                     ],
                                                 );
@@ -229,12 +233,14 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         .color(palette.secondary),
                                                 );
                                             }
-                                            let formatted =
-                                                if code.len() == 8 && !code.contains('-') {
-                                                    format!("{}-{}", &code[..4], &code[4..])
-                                                } else {
-                                                    code.clone()
-                                                };
+                                            let formatted = if code.is_ascii()
+                                                && code.len() == 8
+                                                && !code.contains('-')
+                                            {
+                                                format!("{}-{}", &code[..4], &code[4..])
+                                            } else {
+                                                code.clone()
+                                            };
                                             let code_frame = Frame::new()
                                                 .fill(palette.surface)
                                                 .stroke(Stroke::new(1.5, palette.accent))
@@ -269,8 +275,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 ui,
                                                 palette,
                                                 &[
-                                                    "Open WhatsApp → Settings → Linked devices",
-                                                    "Tap Link a device → Link with phone number",
+                                                    "Open WhatsApp > Settings > Linked devices",
+                                                    "Tap Link a device > Link with phone number",
                                                     "Enter the 8-character code above",
                                                 ],
                                             );
@@ -356,7 +362,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                     ui,
                                                     palette,
                                                     &[
-                                                        "Open WhatsApp → Settings → Linked devices",
+                                                        "Open WhatsApp > Settings > Linked devices",
                                                         "Tap Link a device",
                                                         "Scan the QR code or use your phone number",
                                                     ],
@@ -370,7 +376,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                                 .strong()
                                                                 .color(palette.on_accent),
                                                         )
-                                                        .min_size(vec2(210.0, 36.0))
+                                                        .min_size(vec2(
+                                                            ui.available_width().min(210.0),
+                                                            36.0,
+                                                        ))
                                                         .fill(palette.accent)
                                                         .corner_radius(CornerRadius::same(10)),
                                                     )
@@ -503,12 +512,12 @@ fn phone_pair_input_view(
         .add_enabled(
             digits_ready,
             egui::Button::new(
-                RichText::new("Get 8-character code")
-                    .size(13.5)
-                    .strong()
-                    .color(palette.on_accent),
-            )
-            .min_size(vec2(210.0, 36.0))
+                    RichText::new("Get 8-character code")
+                        .size(13.5)
+                        .strong()
+                        .color(palette.on_accent),
+                )
+                .min_size(vec2(ui.available_width().min(210.0), 36.0))
             .fill(palette.accent)
             .corner_radius(CornerRadius::same(10)),
         )

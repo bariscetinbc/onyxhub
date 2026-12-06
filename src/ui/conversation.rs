@@ -164,7 +164,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         )
     };
     if info_open_t > 0.02 {
-        let drawer_w = (info_open_t * 288.0).max(16.0);
+        let target_w = 288.0_f32.min((ui.available_width() * 0.45).max(200.0));
+        let drawer_w = (info_open_t * target_w).max(16.0);
         let drawer_chat = if drawer_w >= 160.0 {
             app.active_account()
                 .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
@@ -692,14 +693,14 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
                                     if !matched_ids.is_empty() {
                                         if ui
-                                            .small_button("↓")
+                                            .small_button("v")
                                             .on_hover_text("Next match (Enter)")
                                             .clicked()
                                         {
                                             step_delta = 1;
                                         }
                                         if ui
-                                            .small_button("↑")
+                                            .small_button("^")
                                             .on_hover_text("Previous match (Shift+Enter)")
                                             .clicked()
                                         {
@@ -1000,7 +1001,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.emoji_search_query)
-                                        .desired_width((ui.available_width() - 34.0).max(120.0))
+                                        .desired_width((ui.available_width() - 34.0).max(60.0))
                                         .hint_text("Search emojis… (e.g. fire, kalp, flag)"),
                                 );
                                 if !app.emoji_search_query.is_empty()
@@ -2305,7 +2306,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             let search_resp = ui.add(
                                 TextEdit::singleline(&mut app.gif_search_query)
                                     .hint_text("Search Tenor GIFs…")
-                                    .desired_width((ui.available_width() - 104.0).max(120.0)),
+                                    .desired_width((ui.available_width() - 104.0).max(60.0)),
                             );
                             if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 trigger_gif_search = true;
@@ -2390,9 +2391,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .id_salt("gif_picker_scroll")
                                 .max_height(185.0)
                                 .show(ui, |ui| {
-                                    let avail = ui.available_width().max(240.0);
+                                    let avail = ui.available_width().max(140.0);
                                     let cols = ((avail / 118.0).floor() as usize).clamp(2, 4);
-                                    let cell_w = ((avail - (cols as f32 - 1.0) * 6.0) / cols as f32).max(86.0);
+                                    let cell_w = ((avail - (cols as f32 - 1.0) * 6.0) / cols as f32).max(60.0);
                                     let cell_h = 74.0;
                                     for row in items.chunks(cols) {
                                         ui.horizontal(|ui| {
@@ -2642,14 +2643,14 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let send_btn_sz = 44.0_f32;
-                    let pill_w = (ui.available_width() - send_btn_sz - 6.0).max(160.0);
+                    let pill_w = (ui.available_width() - send_btn_sz - 6.0).max(120.0);
                     Frame::new()
                         .fill(palette.surface)
                         .stroke(Stroke::new(1.0, palette.outline_strong))
                         .corner_radius(CornerRadius::same(24))
                         .inner_margin(Margin::symmetric(6, 5))
                         .show(ui, |ui| {
-                            ui.set_width((pill_w - 14.0).max(140.0));
+                            ui.set_width((pill_w - 14.0).max(100.0));
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 if icon_button(
@@ -2668,7 +2669,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     app.quick_replies_open = false;
                                 }
 
-                                let input_w = (ui.available_width() - 42.0).max(80.0);
+                                let input_w = (ui.available_width() - 42.0).max(48.0);
                                 let (typed_send, edit_last) = render_composer_text_edit(
                                     ui,
                                     app,
@@ -3174,11 +3175,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let outer_avail_w = ui.available_width();
             let pad_x = if is_mobile { 10 } else { 16 };
             let pad_y = if is_mobile { 6 } else { 8 };
-            let inner_avail_w = (outer_avail_w - pad_x as f32 * 2.0).max(200.0);
+            let inner_avail_w = (outer_avail_w - pad_x as f32 * 2.0).max(140.0);
             let max_bubble_w = if is_mobile {
-                (inner_avail_w * 0.84).clamp(180.0, 360.0)
+                (inner_avail_w * 0.84).min(360.0).max(inner_avail_w.min(160.0))
             } else {
-                (inner_avail_w * 0.62).clamp(220.0, 500.0)
+                (inner_avail_w * 0.62).min(500.0).max(inner_avail_w.min(200.0))
             };
             let heights_cache_key = (
                 chat_id,
@@ -3751,7 +3752,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                             let (_, safe_bottom) =
                                 crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
-                            let sheet_w = (screen.width() - 16.0).clamp(260.0, 460.0);
+                            let sheet_w = (screen.width() - 16.0).min(460.0).max(200.0);
                             let mut close_sheet = false;
                             egui::Area::new(egui::Id::unique("mobile-msg-sheet-card"))
                                 .order(egui::Order::Foreground)
@@ -3766,7 +3767,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         .corner_radius(CornerRadius::same(22))
                                         .inner_margin(Margin::symmetric(14, 12))
                                         .show(ui, |ui| {
-                                            ui.set_width(sheet_w - 28.0);
+                                            ui.set_width((sheet_w - 30.0).max(160.0));
                                             ui.vertical_centered(|ui| {
                                                 let (hr, _) = ui.allocate_exact_size(
                                                     vec2(38.0, 6.0),
@@ -3784,7 +3785,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             ui.add_space(6.0);
 
                                             // Quick Emoji Reaction Strip
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 4.0;
                                                 for (emoji, label) in [
                                                     ("👍", "Thumbs up"),
@@ -4358,9 +4359,10 @@ fn render_message_row(
                         );
                         let tick_w = if msg.outgoing { 16.0 } else { 0.0 };
                         let pill_w = ts_galley.size().x + tick_w + 12.0;
+                        let pill_x = (mr.right() - pill_w - 4.0).max(mr.left() + 2.0);
                         let pill_r = egui::Rect::from_min_size(
-                            pos2(mr.right() - pill_w - 4.0, mr.bottom() - 20.0),
-                            vec2(pill_w, 16.0),
+                            pos2(pill_x, (mr.bottom() - 20.0).max(mr.top() + 2.0)),
+                            vec2(pill_w.min((mr.width() - 4.0).max(20.0)), 16.0),
                         );
                         painter.rect_filled(
                             pill_r,
@@ -4398,23 +4400,32 @@ fn render_message_row(
                     let is_sticker = msg
                         .media_spec
                         .as_ref()
-                        .is_some_and(|s| matches!(s.kind, crate::model::MediaKind::Sticker));
+                        .is_some_and(|s| matches!(s.kind, crate::model::MediaKind::Sticker))
+                        || msg
+                            .media_caption
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("sticker"));
                     let max_media_w = if is_sticker {
-                        (max_w - 14.0).clamp(110.0, 176.0)
+                        (max_w - 14.0).min(176.0).max(80.0)
                     } else {
-                        (max_w - 14.0).clamp(150.0, 276.0)
+                        (max_w - 14.0).min(276.0).max(96.0)
                     };
                     let max_media_h = if is_sticker {
                         max_media_w
                     } else {
-                        (max_media_w * 0.92).clamp(140.0, 250.0)
+                        (max_media_w * 1.25).min(320.0).max(100.0)
                     };
                     if let Some(tex) = media_tex {
                         let tsize = tex.size_vec2();
                         let safe_w = tsize.x.max(1.0);
                         let safe_h = tsize.y.max(1.0);
                         let fit_scale = (max_media_w / safe_w).min(max_media_h / safe_h);
-                        let scale = if fit_scale > 1.0 && safe_w < 64.0 && safe_h < 64.0 {
+                        let scale = if is_sticker {
+                            fit_scale.min(1.5)
+                        } else if fit_scale > 1.0
+                            && safe_w < max_media_w * 0.75
+                            && safe_h < max_media_h * 0.75
+                        {
                             fit_scale.min(2.5)
                         } else {
                             fit_scale.min(1.0)
@@ -4585,12 +4596,12 @@ fn render_message_row(
         let snug_w = if can_inline_meta {
             (body_max_w + meta_w + 14.0)
                 .max(sender_header_w)
-                .clamp(64.0, max_w)
+                .clamp(64.0_f32.min(max_w), max_w)
         } else if is_plain_text_bubble && !msg.body.trim().is_empty() {
             (body_max_w + 10.0)
                 .max(sender_header_w)
                 .max(meta_w + 16.0)
-                .clamp(72.0, max_w)
+                .clamp(72.0_f32.min(max_w), max_w)
         } else if let Some(reply) = &msg.reply_to
             && msg.attachment.is_none()
             && msg.voice_note.is_none()
@@ -4616,7 +4627,7 @@ fn render_message_row(
                 .max(reply_box_w)
                 .max(sender_header_w)
                 .max(meta_w + 18.0)
-                .clamp(140.0, max_w)
+                .clamp(140.0_f32.min(max_w), max_w)
         } else {
             max_w
         };
@@ -4729,7 +4740,7 @@ fn render_message_row(
                         // Document Attachment Card
                         if let Some(att) = &msg.attachment {
                             let card_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 52);
-                            let doc_w = (max_w - 28.0).clamp(140.0, 250.0);
+                            let doc_w = (max_w - 28.0).min(250.0).max(96.0);
                             Frame::new()
                                 .fill(card_bg)
                                 .corner_radius(CornerRadius::same(8))
@@ -4832,7 +4843,7 @@ fn render_message_row(
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let bar_count = vn.bars.len().max(1);
                                     let wave_w = (bar_count as f32 * 6.0)
-                                        .min((max_w - 78.0).clamp(100.0, 210.0));
+                                        .min((max_w - 78.0).min(210.0).max(64.0));
                                     let (wave_r, wave_resp) =
                                         ui.allocate_exact_size(vec2(wave_w, 22.0), Sense::click());
                                     if wave_resp.hovered() {
@@ -4928,7 +4939,7 @@ fn render_message_row(
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_min_width((max_w - 24.0).clamp(140.0, 220.0));
+                                    ui.set_min_width((max_w - 24.0).min(220.0).max(80.0));
                                     ui.horizontal(|ui| {
                                         let (ic_r, _) =
                                             ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
@@ -4983,7 +4994,7 @@ fn render_message_row(
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_min_width((max_w - 24.0).clamp(140.0, 220.0));
+                                    ui.set_min_width((max_w - 24.0).min(220.0).max(80.0));
                                     ui.horizontal(|ui| {
                                         let (av_r, _) =
                                             ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
@@ -5071,7 +5082,7 @@ fn render_message_row(
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_min_width((max_w - 24.0).clamp(140.0, 220.0));
+                                    ui.set_min_width((max_w - 24.0).min(220.0).max(80.0));
                                     let total_votes = poll.votes.len();
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -5130,7 +5141,7 @@ fn render_message_row(
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
                                                     ui.horizontal(|ui| {
-                                                        let prefix = if voted { "✓ " } else { "○ " };
+                                                        let prefix = if voted { "[x] " } else { "[ ] " };
                                                         let opt_max_w = (ui.available_width()
                                                             - if count > 0 { 32.0 } else { 4.0 })
                                                         .max(60.0);
@@ -6348,8 +6359,8 @@ fn show_no_accounts_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) 
             let card_rect = egui::Rect::from_center_size(
                 canvas.center(),
                 vec2(
-                    (canvas.width() - 28.0).clamp(240.0, 380.0),
-                    (canvas.height() - 28.0).clamp(180.0, 260.0),
+                    (canvas.width() - 24.0).min(380.0).max(160.0),
+                    (canvas.height() - 24.0).min(260.0).max(140.0),
                 ),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
@@ -6383,7 +6394,7 @@ fn show_no_accounts_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) 
                                             .strong()
                                             .color(palette.on_accent),
                                     )
-                                    .min_size(vec2(210.0, 36.0))
+                                    .min_size(vec2(ui.available_width().min(210.0), 36.0))
                                     .fill(palette.accent)
                                     .corner_radius(CornerRadius::same(10)),
                                 )
@@ -7014,7 +7025,8 @@ fn show_contact_info_panel(
                                         let gap = 5.0;
                                         let cell = ((ui.available_width() - gap * (cols as f32 - 1.0))
                                             / cols as f32)
-                                            .clamp(56.0, 88.0);
+                                            .min(120.0)
+                                            .max(48.0);
                                         for chunk in filtered_media.iter().take(24).copied().collect::<Vec<_>>().chunks(cols) {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = gap;

@@ -1211,9 +1211,9 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             for f in &custom_folders {
                                                 let has = c.folders.iter().any(|rf| rf == f);
                                                 let lbl = if has {
-                                                    format!("✓ {f}")
+                                                    format!("[x] {f}")
                                                 } else {
-                                                    format!("   {f}")
+                                                    format!("[ ] {f}")
                                                 };
                                                 if ui.button(lbl).clicked() {
                                                     toggle_folder =

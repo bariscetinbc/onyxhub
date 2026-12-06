@@ -286,7 +286,7 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 continue;
                             }
-                            let inner_w = (avail_w - 28.0).max(180.0);
+                            let inner_w = (avail_w - 30.0).max(120.0);
                             let card = Frame::new()
                                 .fill(palette.panel)
                                 .stroke(Stroke::new(1.0, palette.outline_strong))
@@ -310,7 +310,7 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             palette.accent,
                                         );
                                         ui.add_space(6.0);
-                                        let text_w = (inner_w - 68.0).max(120.0);
+                                        let text_w = (inner_w - 68.0).max(60.0);
                                         ui.allocate_ui_with_layout(
                                             vec2(text_w, 0.0),
                                             egui::Layout::top_down(egui::Align::Min),
@@ -413,7 +413,7 @@ fn section_icon(sec: SettingsSection) -> Icon {
 fn settings_card(ui: &mut Ui, palette: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
     let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
     let pad: i8 = if is_mobile { 12 } else { 16 };
-    let inner_w = (ui.available_width() - (pad as f32) * 2.0 - 2.0).max(160.0);
+    let inner_w = (ui.available_width() - (pad as f32) * 2.0 - 2.0).max(100.0);
     Frame::new()
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.outline_strong))
@@ -443,7 +443,7 @@ fn toggle_row(
     dirty: &mut bool,
 ) {
     let row_w = ui.available_width();
-    let text_w = (row_w - 52.0).max(120.0);
+    let text_w = (row_w - 56.0).max(60.0);
     ui.horizontal(|ui| {
         ui.set_width(row_w);
         ui.allocate_ui_with_layout(
@@ -571,7 +571,7 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             } else {
                 format!("{} · {} chats", acc.phone, acc.chats.len())
             };
-            let card_inner_w = (ui.available_width() - 24.0).max(160.0);
+            let card_inner_w = (ui.available_width() - 26.0).max(100.0);
             Frame::new()
                 .fill(palette.surface)
                 .stroke(Stroke::new(1.0, palette.outline))
@@ -614,7 +614,7 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     };
 
                     if narrow {
-                        profile_identity(ui, (card_inner_w - 44.0).max(120.0));
+                        profile_identity(ui, (card_inner_w - 44.0).max(60.0));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -705,7 +705,7 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
                         });
                     } else {
-                        profile_identity(ui, card_inner_w);
+                        profile_identity(ui, (card_inner_w - 44.0).max(80.0));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -857,28 +857,56 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Darkness depth")
-                    .size(13.0)
-                    .color(palette.text),
-            );
-            ui.spacing_mut().slider_width = (ui.available_width() - 56.0).clamp(80.0, 220.0);
+        if ui.available_width() < 260.0 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Darkness depth")
+                        .size(13.0)
+                        .color(palette.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}%",
+                            (app.settings.darkness_depth * 100.0).round() as u32
+                        ))
+                        .size(12.0)
+                        .color(palette.secondary),
+                    );
+                });
+            });
+            ui.spacing_mut().slider_width = (ui.available_width() - 12.0).min(220.0).max(60.0);
             if ui
                 .add(Slider::new(&mut app.settings.darkness_depth, 0.0..=1.0).show_value(false))
                 .changed()
             {
                 app.dirty = true;
             }
-            ui.label(
-                RichText::new(format!(
-                    "{}%",
-                    (app.settings.darkness_depth * 100.0).round() as u32
-                ))
-                .size(12.0)
-                .color(palette.secondary),
-            );
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Darkness depth")
+                        .size(13.0)
+                        .color(palette.text),
+                );
+                ui.spacing_mut().slider_width =
+                    (ui.available_width() - 56.0).min(220.0).max(48.0);
+                if ui
+                    .add(Slider::new(&mut app.settings.darkness_depth, 0.0..=1.0).show_value(false))
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}%",
+                        (app.settings.darkness_depth * 100.0).round() as u32
+                    ))
+                    .size(12.0)
+                    .color(palette.secondary),
+                );
+            });
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -923,13 +951,25 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
         if app.settings.custom_wallpaper_path.is_some() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Wallpaper dimming")
-                        .size(12.5)
-                        .color(palette.secondary),
-                );
-                ui.spacing_mut().slider_width = (ui.available_width() - 56.0).clamp(80.0, 220.0);
+            if ui.available_width() < 260.0 {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Wallpaper dimming")
+                            .size(12.5)
+                            .color(palette.secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}%",
+                                (app.settings.wallpaper_dim * 100.0).round() as u32
+                            ))
+                            .size(12.0)
+                            .color(palette.secondary),
+                        );
+                    });
+                });
+                ui.spacing_mut().slider_width = (ui.available_width() - 12.0).min(220.0).max(60.0);
                 if ui
                     .add(
                         egui::Slider::new(&mut app.settings.wallpaper_dim, 0.30..=0.92)
@@ -939,15 +979,34 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 {
                     app.dirty = true;
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "{}%",
-                        (app.settings.wallpaper_dim * 100.0).round() as u32
-                    ))
-                    .size(12.0)
-                    .color(palette.secondary),
-                );
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Wallpaper dimming")
+                            .size(12.5)
+                            .color(palette.secondary),
+                    );
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() - 56.0).min(220.0).max(48.0);
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.settings.wallpaper_dim, 0.30..=0.92)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        app.dirty = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}%",
+                            (app.settings.wallpaper_dim * 100.0).round() as u32
+                        ))
+                        .size(12.0)
+                        .color(palette.secondary),
+                    );
+                });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -964,7 +1023,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).clamp(100.0, 240.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).min(240.0).max(60.0);
             if ui
                 .add(
                     egui::Slider::new(&mut app.settings.font_size_px, 11.5..=17.5)
@@ -1363,42 +1422,55 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 &mut app.settings.notification_sound,
                 &mut app.dirty,
             );
-            if ui.button("Send Test Notification").clicked() {
-                let active_target = app
-                    .active_account()
-                    .and_then(|a| a.active_chat_id.map(|cid| (a.id, cid, a.name.clone())));
-                if let Some((aid, cid, acc_name)) = active_target {
-                    app.push_message_toast(
-                        "Notifications Active",
-                        "Try replying right from this notification!",
-                        acc_name,
-                        aid,
-                        cid,
-                    );
-                    if let Some(hub) = &app.notif_hub {
-                        hub.notify(
-                            "OnyxHub · Notifications Active".to_owned(),
-                            "Desktop notifications with inline reply are ready.".to_owned(),
-                            Some((aid, cid)),
-                            "Type a quick reply…".to_owned(),
+            toggle_row(
+                ui,
+                palette,
+                "Message sent sound",
+                "Play a subtle pop when you send a message.",
+                &mut app.settings.send_message_sound,
+                &mut app.dirty,
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Send Test Notification").clicked() {
+                    let active_target = app
+                        .active_account()
+                        .and_then(|a| a.active_chat_id.map(|cid| (a.id, cid, a.name.clone())));
+                    if let Some((aid, cid, acc_name)) = active_target {
+                        app.push_message_toast(
+                            "Notifications Active",
+                            "Try replying right from this notification!",
+                            acc_name,
+                            aid,
+                            cid,
                         );
-                    }
-                } else {
-                    app.push_toast(
-                        "Notifications Active",
-                        "Desktop notification banners are enabled for this profile.",
-                        "System",
-                    );
-                    if let Some(hub) = &app.notif_hub {
-                        hub.notify(
-                            "OnyxHub · Notifications Active".to_owned(),
-                            "Desktop notification banners are enabled.".to_owned(),
-                            None,
-                            String::new(),
+                        if let Some(hub) = &app.notif_hub {
+                            hub.notify(
+                                "OnyxHub · Notifications Active".to_owned(),
+                                "Desktop notifications with inline reply are ready.".to_owned(),
+                                Some((aid, cid)),
+                                "Type a quick reply…".to_owned(),
+                            );
+                        }
+                    } else {
+                        app.push_toast(
+                            "Notifications Active",
+                            "Desktop notification banners are enabled for this profile.",
+                            "System",
                         );
+                        if let Some(hub) = &app.notif_hub {
+                            hub.notify(
+                                "OnyxHub · Notifications Active".to_owned(),
+                                "Desktop notification banners are enabled.".to_owned(),
+                                None,
+                                String::new(),
+                            );
+                        }
                     }
                 }
-            }
+                if ui.button("Test Send Sound").clicked() {
+                    crate::desktop_services::play_send_sound();
+                }
+            });
             let pending_sched = app.scheduled_messages.len() + app.reminders.len();
             if ui
                 .button(format!("Scheduled Messages & Reminders ({pending_sched})"))
@@ -1676,7 +1748,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             ui.add(
                 TextEdit::singleline(&mut app.backup_password_input)
                     .password(true)
-                    .desired_width(170.0)
+                    .desired_width(ui.available_width().min(170.0).max(90.0))
                     .hint_text("Backup password…"),
             );
             if ui
@@ -1781,7 +1853,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 if ui
                     .add(
                         TextEdit::singleline(&mut app.settings.whisper_api_url)
-                            .desired_width(ui.available_width().clamp(140.0, 290.0))
+                            .desired_width(ui.available_width().min(290.0).max(80.0))
                             .hint_text("Optional — leave empty to use local whisper-cli"),
                     )
                     .changed()
@@ -1799,7 +1871,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     .add(
                         TextEdit::singleline(&mut app.settings.whisper_api_key)
                             .password(true)
-                            .desired_width(ui.available_width().clamp(140.0, 290.0))
+                            .desired_width(ui.available_width().min(290.0).max(80.0))
                             .hint_text("Optional bearer token"),
                     )
                     .changed()
@@ -1836,7 +1908,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 if ui
                     .add(
                         TextEdit::singleline(&mut app.settings.download_folder)
-                            .desired_width(ui.available_width().clamp(140.0, 300.0)),
+                            .desired_width(ui.available_width().min(300.0).max(80.0)),
                     )
                     .changed()
                 {
@@ -1857,7 +1929,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     if ui
                         .add(
                             TextEdit::singleline(&mut app.settings.webview_proxy_url)
-                                .desired_width((ui.available_width() - 120.0).max(120.0))
+                                .desired_width(ui.available_width().min(240.0).max(90.0))
                                 .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
                         )
                         .changed()
@@ -1884,7 +1956,9 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     if ui
                         .add(
                             TextEdit::singleline(&mut app.settings.webview_proxy_url)
-                                .desired_width(ui.available_width().clamp(160.0, 260.0))
+                                .desired_width(
+                                    (ui.available_width() - 120.0).min(260.0).max(80.0),
+                                )
                                 .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
                         )
                         .changed()

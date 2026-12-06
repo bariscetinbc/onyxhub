@@ -44,8 +44,8 @@ mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name '*.class')
     --manifest "$APP_DIR/android/AndroidManifest.xml" \
     --min-sdk-version 24 \
     --target-sdk-version 34 \
-    --version-code 20501000 \
-    --version-name 2.5.1 \
+    --version-code 20502000 \
+    --version-name 2.5.2 \
     -o "$BUILD_DIR/unaligned.apk" \
     "$BUILD_DIR/res.zip"
 

@@ -108,6 +108,19 @@ struct DecodedImageResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct LightboxGalleryItem {
+    pub msg_id: u64,
+    pub path: String,
+    pub caption: String,
+    pub sender: String,
+    pub timestamp: String,
+    pub is_video: bool,
+    pub is_sticker: bool,
+    pub wa_id: Option<String>,
+    pub spec: Option<MediaDownloadSpec>,
+}
+
+#[derive(Clone, Debug)]
 pub struct LightboxState {
     pub account_id: u64,
     pub chat_id: u64,
@@ -117,6 +130,14 @@ pub struct LightboxState {
     pub pan: [f32; 2],
     pub last_scroll_at: f64,
     pub requested_wa_ids: HashSet<String>,
+    pub swipe_offset: [f32; 2],
+    pub swipe_axis: u8,
+    pub swipe_velocity_x: f32,
+    pub pinch_active: bool,
+    pub pinch_cooldown_until: f64,
+    pub cached_chat_jid: String,
+    pub cached_items: Arc<Vec<LightboxGalleryItem>>,
+    pub cached_sig: u64,
 }
 
 pub fn is_video_path(path: &str) -> bool {
@@ -3492,6 +3513,14 @@ impl ObsidianApp {
             pan: [0.0, 0.0],
             last_scroll_at: 0.0,
             requested_wa_ids: HashSet::new(),
+            swipe_offset: [0.0, 0.0],
+            swipe_axis: 0,
+            swipe_velocity_x: 0.0,
+            pinch_active: false,
+            pinch_cooldown_until: 0.0,
+            cached_chat_jid: String::new(),
+            cached_items: Arc::new(Vec::new()),
+            cached_sig: 0,
         };
         let download_req = self
             .accounts
@@ -3672,10 +3701,22 @@ impl ObsidianApp {
         }
     }
 
+    pub fn play_outgoing_send_sound(&self) {
+        if self.settings.send_message_sound
+            && !self.settings.global_mute
+            && self.screenshot_path.is_none()
+        {
+            crate::desktop_services::play_send_sound();
+        }
+    }
+
     /// Sends a reply directly to any account/chat (e.g. from a desktop or in-app notification)
     /// without switching away from the user's current chat or web app.
     pub fn send_quick_reply(&mut self, account_id: u64, chat_id: u64, raw_text: &str) {
         self.send_quick_reply_internal(account_id, chat_id, raw_text, true, true);
+        if !raw_text.trim().is_empty() {
+            self.play_outgoing_send_sound();
+        }
     }
 
     pub(crate) fn send_quick_reply_internal(
@@ -4710,6 +4751,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.play_outgoing_send_sound();
         self.dirty = true;
     }
 
@@ -5057,6 +5099,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.play_outgoing_send_sound();
         self.dirty = true;
     }
 
@@ -5194,6 +5237,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.play_outgoing_send_sound();
         self.gif_picker_open = false;
         self.dirty = true;
     }
@@ -6855,6 +6899,9 @@ impl ObsidianApp {
                 });
             }
         }
+        if editing_id.is_none() {
+            self.play_outgoing_send_sound();
+        }
         self.open_chat_unread_divider = None;
         self.dirty = true;
     }
@@ -7182,6 +7229,7 @@ impl ObsidianApp {
                     format!("Forwarded to {target_name}"),
                     "WhatsApp",
                 );
+                self.play_outgoing_send_sound();
                 self.dirty = true;
                 return;
             }
@@ -7254,6 +7302,7 @@ impl ObsidianApp {
             format!("Forwarded to {target_name}"),
             "WhatsApp",
         );
+        self.play_outgoing_send_sound();
         self.dirty = true;
     }
 
@@ -7916,6 +7965,7 @@ impl ObsidianApp {
                 }
             }
         }
+        self.play_outgoing_send_sound();
         self.poll_modal_open = false;
         self.poll_question_input.clear();
         self.poll_options_input.clear();
@@ -8077,6 +8127,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.play_outgoing_send_sound();
         self.location_modal_open = false;
         self.location_lat_input.clear();
         self.location_lon_input.clear();
@@ -8150,6 +8201,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.play_outgoing_send_sound();
         self.emoji_picker_open = false;
     }
 
