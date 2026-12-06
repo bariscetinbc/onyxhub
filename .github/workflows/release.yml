@@ -343,11 +343,18 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build Android arm64 APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          keytool -genkeypair -v -keystore release.keystore -alias obsidianchat \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass obsidianchat-release -keypass obsidianchat-release \
-            -dname "CN=Obsidian Chat, OU=Mobile, O=Obsidian Chat, L=Internet, S=OpenSource, C=US"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is not configured. Refusing to generate a throwaway signing key." >&2
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
+          trap 'rm -f release.keystore' EXIT
           bash scripts/build_android_apk.sh
           OUT_APK="dist/onyxhub-${{ steps.meta.outputs.tag }}-android-arm64.apk"
           cp dist/onyxhub-android-arm64.apk "$OUT_APK"

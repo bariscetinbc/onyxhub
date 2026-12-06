@@ -157,6 +157,36 @@ mod imp {
     static DESTROY_WAKER: OnceLock<Mutex<Option<winit::platform::android::activity::AndroidAppWaker>>> =
         OnceLock::new();
     static SOUND_HELPER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static BATTERY_OPT_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+    static NOTIF_PERM_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+    static BG_RUNNING_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+
+    fn invalidate_bg_status_caches() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        for slot in [&BATTERY_OPT_CACHE, &NOTIF_PERM_CACHE, &BG_RUNNING_CACHE] {
+            if let Some(m) = slot.get() {
+                if let Ok(mut guard) = m.lock() {
+                    guard.0 = expired;
+                }
+            }
+        }
+    }
+
+    fn ensure_app_context_and_bg_class(env: &mut jni::Env<'_>) {
+        if cached_app_context(env).is_some() && cached_bg_class(env).is_some() {
+            return;
+        }
+        if let Some(app) = get_android_app() {
+            let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+            if !act_ptr.is_null() {
+                let act = unsafe { JObject::from_raw(env, act_ptr) };
+                cache_app_context_and_bg_class(env, &act, None);
+                std::mem::forget(act);
+            }
+        }
+    }
 
     pub fn set_activity_waker(waker: winit::platform::android::activity::AndroidAppWaker) {
         *DESTROY_WAKER
@@ -286,6 +316,7 @@ mod imp {
                     .unwrap_or_else(Instant::now);
             }
         }
+        invalidate_bg_status_caches();
         configure_system_bars(&app);
     }
 
@@ -2493,12 +2524,14 @@ mod imp {
     }
 
     pub fn set_android_background_enabled(enabled: bool) {
+        invalidate_bg_status_caches();
         let used_cached = (|| -> bool {
             let Some(vm) = get_java_vm() else {
                 return false;
             };
             let mut invoked = false;
             let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                ensure_app_context_and_bg_class(env);
                 if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
                     if env
                         .call_static_method(
@@ -2540,11 +2573,24 @@ mod imp {
     }
 
     pub fn android_background_is_running() -> bool {
+        let now = Instant::now();
+        let cache = BG_RUNNING_CACHE.get_or_init(|| {
+            Mutex::new((
+                now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+                false,
+            ))
+        });
+        if let Ok(guard) = cache.lock() {
+            if now.duration_since(guard.0) < Duration::from_millis(1500) {
+                return guard.1;
+            }
+        }
         let Some(vm) = get_java_vm() else {
             return false;
         };
         let mut running = false;
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            ensure_app_context_and_bg_class(env);
             if let Some(cls) = cached_bg_class(env) {
                 if let Ok(v) =
                     env.call_static_method(&cls, jni_str!("isRunning"), jni_sig!("()Z"), &[])
@@ -2557,15 +2603,31 @@ mod imp {
             clear_if_exception(env);
             Ok(())
         });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), running);
+        }
         running
     }
 
     pub fn android_has_notification_permission() -> bool {
+        let now = Instant::now();
+        let cache = NOTIF_PERM_CACHE.get_or_init(|| {
+            Mutex::new((
+                now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+                true,
+            ))
+        });
+        if let Ok(guard) = cache.lock() {
+            if now.duration_since(guard.0) < Duration::from_millis(1500) {
+                return guard.1;
+            }
+        }
         let Some(vm) = get_java_vm() else {
             return true;
         };
         let mut granted = true;
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            ensure_app_context_and_bg_class(env);
             if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
                 if let Ok(v) = env.call_static_method(
                     &cls,
@@ -2581,10 +2643,14 @@ mod imp {
             clear_if_exception(env);
             Ok(())
         });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), granted);
+        }
         granted
     }
 
     pub fn android_request_notification_permission() {
+        invalidate_bg_status_caches();
         let _ = run_on_activity_main_thread(|env, activity| {
             cache_app_context_and_bg_class(env, activity, None);
             if let Ok(Some(cls)) = load_app_class(
@@ -2605,11 +2671,24 @@ mod imp {
     }
 
     pub fn android_is_ignoring_battery_optimizations() -> bool {
+        let now = Instant::now();
+        let cache = BATTERY_OPT_CACHE.get_or_init(|| {
+            Mutex::new((
+                now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+                false,
+            ))
+        });
+        if let Ok(guard) = cache.lock() {
+            if now.duration_since(guard.0) < Duration::from_millis(1500) {
+                return guard.1;
+            }
+        }
         let Some(vm) = get_java_vm() else {
-            return true;
+            return false;
         };
-        let mut ignoring = true;
+        let mut ignoring = false;
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            ensure_app_context_and_bg_class(env);
             if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
                 if let Ok(v) = env.call_static_method(
                     &cls,
@@ -2625,10 +2704,14 @@ mod imp {
             clear_if_exception(env);
             Ok(())
         });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), ignoring);
+        }
         ignoring
     }
 
     pub fn android_request_ignore_battery_optimizations() {
+        invalidate_bg_status_caches();
         let _ = run_on_activity_main_thread(|env, activity| {
             cache_app_context_and_bg_class(env, activity, None);
             if let Ok(Some(cls)) = load_app_class(
@@ -2640,6 +2723,27 @@ mod imp {
                 let _ = env.call_static_method(
                     &cls,
                     jni_str!("requestIgnoreBatteryOptimizations"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn android_open_app_battery_settings() {
+        invalidate_bg_status_caches();
+        let _ = run_on_activity_main_thread(|env, activity| {
+            cache_app_context_and_bg_class(env, activity, None);
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &BG_SERVICE_CLS,
+                "org.obsidianchat.app.OnyxBackgroundService",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("openAppBatterySettings"),
                     jni_sig!("(Landroid/app/Activity;)V"),
                     &[JValue::Object(activity)],
                 );
@@ -2806,6 +2910,7 @@ mod imp {
         true
     }
     pub fn android_request_ignore_battery_optimizations() {}
+    pub fn android_open_app_battery_settings() {}
     pub fn move_task_to_back() {}
     pub fn android_webview_is_running(_account_id: u64) -> bool {
         false
@@ -2959,8 +3064,8 @@ pub use imp::{
     android_background_is_running, android_biometric_available, android_cancel_biometric_unlock,
     android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
-    android_open_local_file, android_play_send_sound, android_record_cancel, android_record_start,
-    android_record_stop,
+    android_open_app_battery_settings, android_open_local_file, android_play_send_sound,
+    android_record_cancel, android_record_start, android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
     android_request_notification_permission, android_updates_dir, android_webview_close_all,
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,

@@ -692,6 +692,74 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
 
+            if cfg!(target_os = "android")
+                && app.screenshot_path.is_none()
+                && !app.settings.battery_opt_banner_dismissed
+                && !crate::android_bridge::android_is_ignoring_battery_optimizations()
+            {
+                ui.add_space(6.0);
+                let avail_w = ui.available_width();
+                Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.warning))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width((avail_w - 26.0).max(100.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new("Battery optimization may close OnyxHub")
+                                .size(13.5)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Allow unrestricted battery so Android stops closing the app in the background.",
+                            )
+                            .size(12.0)
+                            .color(palette.secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Fix Now")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                crate::android_bridge::android_request_ignore_battery_optimizations();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("App Battery Settings")
+                                            .size(12.0)
+                                            .color(palette.text),
+                                    )
+                                    .fill(palette.surface)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                crate::android_bridge::android_open_app_battery_settings();
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                app.settings.battery_opt_banner_dismissed = true;
+                                app.dirty = true;
+                            }
+                        });
+                    });
+            }
+
             // Collect lightweight unified chat indices without cloning rows every frame
             let query = app.chat_search.trim().to_lowercase();
             let active_folder = app.active_custom_folder.clone();

@@ -1013,8 +1013,11 @@ impl ObsidianApp {
         #[cfg(target_os = "android")]
         {
             if enabled {
+                self.settings.battery_opt_banner_dismissed = false;
                 if !crate::android_bridge::android_has_notification_permission() {
                     crate::android_bridge::android_request_notification_permission();
+                } else if !crate::android_bridge::android_is_ignoring_battery_optimizations() {
+                    crate::android_bridge::android_request_ignore_battery_optimizations();
                 }
                 crate::android_bridge::set_android_background_enabled(true);
                 self.push_toast(

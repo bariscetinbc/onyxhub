@@ -1,6 +1,7 @@
 package org.obsidianchat.app;
 
 import android.app.Activity;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -16,18 +17,21 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class OnyxBackgroundService extends Service {
+    public static final String ACTION_RESTART_BG = "org.obsidianchat.app.ACTION_RESTART_BG";
     private static final String PREFS_NAME = "onyxhub_bg";
     private static final String KEY_ENABLED = "enabled";
     private static final String BG_CHANNEL_ID = "onyxhub_background_sync";
     private static final String MSG_CHANNEL_ID = "obsidian_messages";
     private static final int BG_NOTIF_ID = 1002;
     private static final int PERM_REQ_NOTIF = 2002;
+    private static final int RESTART_REQ_CODE = 1009;
 
     private static volatile boolean sRunning = false;
     private static final AtomicBoolean sNativeBooted = new AtomicBoolean(false);
@@ -51,10 +55,11 @@ public final class OnyxBackgroundService extends Service {
         appCtx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
-            .apply();
+            .commit();
         if (enabled) {
             startServiceIfAllowed(appCtx);
         } else {
+            cancelScheduledRestart(appCtx);
             try {
                 appCtx.stopService(new Intent(appCtx, OnyxBackgroundService.class));
             } catch (Throwable ignored) {
@@ -108,7 +113,7 @@ public final class OnyxBackgroundService extends Service {
             PowerManager pm = (PowerManager) ctx.getApplicationContext().getSystemService(POWER_SERVICE);
             return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
         } catch (Throwable ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -131,6 +136,74 @@ public final class OnyxBackgroundService extends Service {
                 activity.startActivity(fallback);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    public static void openAppBatterySettings(Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        String pkg = activity.getPackageName();
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + pkg)
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(intent);
+        } catch (Throwable err) {
+            if (Build.VERSION.SDK_INT >= 23) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    activity.startActivity(fallback);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static PendingIntent buildRestartPendingIntent(Context ctx) {
+        Context appCtx = ctx.getApplicationContext();
+        Intent restartIntent = new Intent(appCtx, OnyxBootReceiver.class);
+        restartIntent.setAction(ACTION_RESTART_BG);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(appCtx, RESTART_REQ_CODE, restartIntent, flags);
+    }
+
+    private static void scheduleRestartIfEnabled(Context ctx, long delayMs) {
+        if (ctx == null || !isEnabled(ctx)) {
+            return;
+        }
+        try {
+            AlarmManager am = (AlarmManager) ctx.getApplicationContext().getSystemService(ALARM_SERVICE);
+            if (am == null) {
+                return;
+            }
+            PendingIntent pi = buildRestartPendingIntent(ctx);
+            long triggerAt = SystemClock.elapsedRealtime() + Math.max(1000L, delayMs);
+            if (Build.VERSION.SDK_INT >= 23) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void cancelScheduledRestart(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        try {
+            AlarmManager am = (AlarmManager) ctx.getApplicationContext().getSystemService(ALARM_SERVICE);
+            if (am != null) {
+                am.cancel(buildRestartPendingIntent(ctx));
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -345,8 +418,17 @@ public final class OnyxBackgroundService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (isEnabled(this)) {
+            scheduleRestartIfEnabled(this, 1500L);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onTimeout(int startId) {
         sRunning = false;
+        scheduleRestartIfEnabled(this, 3000L);
         stopSelf();
     }
 
@@ -357,6 +439,9 @@ public final class OnyxBackgroundService extends Service {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
             stopForeground(true);
+        }
+        if (isEnabled(this)) {
+            scheduleRestartIfEnabled(this, 3000L);
         }
         super.onDestroy();
     }

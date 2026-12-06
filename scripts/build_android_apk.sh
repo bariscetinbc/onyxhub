@@ -38,14 +38,27 @@ mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name '*.class')
 "$BUILD_TOOLS/d8" --min-api 24 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
 
 # C. Compile resources and link base APK with explicit AndroidManifest.xml
+VERSION_NAME="$(python3 -c '
+import re, pathlib
+text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+m = re.search(r"^version\s*=\s*\"([0-9]+)\.([0-9]+)\.([0-9]+)\"", text, re.M)
+assert m, "Could not parse package version from Cargo.toml"
+print(f"{m.group(1)}.{m.group(2)}.{m.group(3)}")
+')"
+VERSION_CODE="$(python3 -c '
+import sys
+maj, min_, pat = (int(x) for x in sys.argv[1].split("."))
+print(maj * 10000000 + min_ * 100000 + pat * 1000)
+' "$VERSION_NAME")"
+
 "$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/android/res" -o "$BUILD_DIR/res.zip"
 "$BUILD_TOOLS/aapt2" link \
     -I "$ANDROID_JAR" \
     --manifest "$APP_DIR/android/AndroidManifest.xml" \
     --min-sdk-version 24 \
     --target-sdk-version 34 \
-    --version-code 20502000 \
-    --version-name 2.5.2 \
+    --version-code "$VERSION_CODE" \
+    --version-name "$VERSION_NAME" \
     -o "$BUILD_DIR/unaligned.apk" \
     "$BUILD_DIR/res.zip"
 
@@ -60,13 +73,17 @@ with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
 PY
 
 # E. Zipalign and sign
+[ -f "$APP_DIR/release.keystore" ] || {
+    echo "ERROR: Missing $APP_DIR/release.keystore" >&2
+    exit 1
+}
 "$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 mkdir -p "$APP_DIR/dist"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$APP_DIR/release.keystore" \
-    --ks-key-alias obsidianchat \
-    --ks-pass pass:obsidianchat-release \
-    --key-pass pass:obsidianchat-release \
+    --ks-key-alias "${ANDROID_KEY_ALIAS:-obsidianchat}" \
+    --ks-pass "pass:${ANDROID_KEYSTORE_PASS:-obsidianchat-release}" \
+    --key-pass "pass:${ANDROID_KEY_PASS:-obsidianchat-release}" \
     --v2-signing-enabled true \
     --v3-signing-enabled true \
     --out "$APP_DIR/dist/onyxhub-android-arm64.apk" \

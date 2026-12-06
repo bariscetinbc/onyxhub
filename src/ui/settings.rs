@@ -1330,22 +1330,64 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .size(12.0)
                             .color(palette.accent),
                     );
-                } else if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Allow Background Battery")
-                                .size(12.0)
-                                .color(palette.text),
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("App Battery Settings")
+                                    .size(11.8)
+                                    .color(palette.secondary),
+                            )
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.outline))
+                            .corner_radius(CornerRadius::same(8)),
                         )
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0, palette.accent))
-                        .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
-                    crate::android_bridge::android_request_ignore_battery_optimizations();
+                        .clicked()
+                    {
+                        crate::android_bridge::android_open_app_battery_settings();
+                    }
+                } else {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Disable Battery Optimization")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.on_accent),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        crate::android_bridge::android_request_ignore_battery_optimizations();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("App Battery Settings")
+                                    .size(12.0)
+                                    .color(palette.text),
+                            )
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.outline))
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        crate::android_bridge::android_open_app_battery_settings();
+                    }
                 }
             });
+            if !ignoring_bat {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Battery optimization can close OnyxHub in the background. Set Battery to Unrestricted so it stays open.",
+                    )
+                    .size(11.5)
+                    .color(palette.secondary),
+                );
+            }
         } else {
             ui.label(
                 RichText::new(

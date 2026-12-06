@@ -241,6 +241,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub bg_permission_dismissed: bool,
     #[serde(default)]
+    pub battery_opt_banner_dismissed: bool,
+    #[serde(default)]
     pub biometric_unlock_enabled: bool,
     #[serde(default)]
     pub away_reply_enabled: bool,
@@ -329,6 +331,7 @@ impl Default for AppSettings {
             unified_chat: false,
             run_in_background: false,
             bg_permission_dismissed: false,
+            battery_opt_banner_dismissed: false,
             biometric_unlock_enabled: false,
             away_reply_enabled: false,
             away_reply_only_quiet_hours: true,

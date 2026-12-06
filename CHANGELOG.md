@@ -2,6 +2,15 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.5.3
+
+### Android In-Place Updates & Battery-Optimization Reliability
+- **Permanent Android Signing Key**: Switched GitHub Releases from generating a throwaway signing key per build to signing every release with one persistent signing key (and auto-incrementing Android `versionCode` directly from `Cargo.toml`). After one final reinstall onto `v2.5.3`, future Android updates will install smoothly in place without uninstalling OnyxHub.
+- **Accurate Battery-Optimization Detection & Prompts**: Fixed a bug where OnyxHub could misreport Android battery status as unrestricted before the Android context was cached, added an in-app warning banner and direct **App Battery Settings** shortcut (for Samsung/Xiaomi/OnePlus/Pixel OEM settings), and automatically prompted for battery exemption when enabling Background Sync.
+- **Background Service Self-Recovery**: Added `AlarmManager` restart scheduling in `OnyxBackgroundService` (`onTaskRemoved`, `onTimeout`, `onDestroy`) handled by `OnyxBootReceiver` so Android stops permanently killing background sync.
+
+---
+
 ## v2.5.2
 
 ### Media Viewer, Sizing, Send Sound & Reliability Fixes
