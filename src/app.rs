@@ -532,6 +532,16 @@ impl ObsidianApp {
                     }
                 }
             }
+            if acc.provider == AccountProvider::WhatsApp {
+                if sanitize_account_lid_pn_state(acc) {
+                    healed_ids = true;
+                }
+                let before_len = acc.chats.len();
+                merge_duplicate_chats(acc);
+                if acc.chats.len() != before_len {
+                    healed_ids = true;
+                }
+            }
         }
         persisted.downloads.retain(|d| {
             !matches!(
@@ -1596,8 +1606,11 @@ impl ObsidianApp {
                                         chat.initials = make_initials(&name);
                                         changed = true;
                                     }
-                                    if chat.alt_jid.is_none() && alt_jid.is_some() {
-                                        chat.alt_jid = alt_jid.clone();
+                                    if assign_chat_alt_jid(
+                                        chat,
+                                        alt_jid.as_deref(),
+                                        &acc.lid_pn_map,
+                                    ) {
                                         changed = true;
                                     }
                                     if let Some(pn) = best_phone_from_jids(
@@ -1633,24 +1646,15 @@ impl ObsidianApp {
                 } => {
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let (Some(pn), Some(lid)) = (&pn_jid, &lid_jid) {
-                            let is_new_mapping =
-                                acc.lid_pn_map.get(pn).map(String::as_str) != Some(lid.as_str());
-                            if is_new_mapping {
-                                acc.lid_pn_map.insert(pn.clone(), lid.clone());
-                                acc.lid_pn_map.insert(lid.clone(), pn.clone());
-                                if !accounts_need_dedup.contains(&account_id) {
-                                    accounts_need_dedup.push(account_id);
-                                }
+                            if record_lid_pn_pair(&mut acc.lid_pn_map, pn, lid, true)
+                                && !accounts_need_dedup.contains(&account_id)
+                            {
+                                accounts_need_dedup.push(account_id);
                             }
                         }
                         for p in &participants {
                             if let (Some(pn), Some(lid)) = (&p.phone_jid, &p.lid_jid) {
-                                acc.lid_pn_map
-                                    .entry(pn.clone())
-                                    .or_insert_with(|| lid.clone());
-                                acc.lid_pn_map
-                                    .entry(lid.clone())
-                                    .or_insert_with(|| pn.clone());
+                                record_lid_pn_pair(&mut acc.lid_pn_map, pn, lid, false);
                             }
                             if let Some(dname) = p.display_name.as_deref() {
                                 if !dname.trim().is_empty() && !looks_like_raw_number(dname) {
@@ -1674,17 +1678,16 @@ impl ObsidianApp {
                         for chat in &mut acc.chats {
                             if chat_matches_jid(chat, &jid, alt, &acc.lid_pn_map) {
                                 if let Some(pn) = &pn_jid {
-                                    if chat.wa_jid.as_deref() != Some(pn.as_str()) {
-                                        chat.alt_jid = Some(pn.clone());
+                                    assign_chat_alt_jid(chat, Some(pn.as_str()), &acc.lid_pn_map);
+                                    if let Some(best_phone) = best_phone_from_jids(
+                                        chat.wa_jid.as_deref(),
+                                        chat.alt_jid.as_deref(),
+                                    ) {
+                                        chat.phone = best_phone;
                                     }
-                                    chat.phone = crate::live::friendly_jid_name(pn);
                                 }
                                 if let Some(lid) = &lid_jid {
-                                    if chat.wa_jid.as_deref() != Some(lid.as_str())
-                                        && chat.alt_jid.is_none()
-                                    {
-                                        chat.alt_jid = Some(lid.clone());
-                                    }
+                                    assign_chat_alt_jid(chat, Some(lid.as_str()), &acc.lid_pn_map);
                                 }
                                 if let Some(dname) = display_name
                                     .as_deref()
@@ -1967,8 +1970,7 @@ impl ObsidianApp {
                     let my_digits = self.account_own_digits(account_id);
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let (Some(aj), Some(aa)) = (&actor_jid, &actor_alt_jid) {
-                            acc.lid_pn_map.insert(aj.clone(), aa.clone());
-                            acc.lid_pn_map.insert(aa.clone(), aj.clone());
+                            record_lid_pn_pair(&mut acc.lid_pn_map, aj, aa, false);
                         }
                         let matched_chat_idx = acc.chats.iter().position(|c| {
                             chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
@@ -2387,6 +2389,7 @@ impl ObsidianApp {
                                     muted_until_secs: None,
                                     archived: false,
                                     favorite: false,
+                                    favorite_order: 0,
                                     notes: String::new(),
                                     folders: Vec::new(),
                                     pinned_message_id: None,
@@ -2528,8 +2531,7 @@ impl ObsidianApp {
         };
 
         for (pn, lid) in lid_pn_mappings {
-            acc.lid_pn_map.insert(pn.clone(), lid.clone());
-            acc.lid_pn_map.insert(lid, pn);
+            record_lid_pn_pair(&mut acc.lid_pn_map, &pn, &lid, true);
         }
         for (jid, pname) in pushnames {
             acc.contact_names.entry(jid).or_insert(pname);
@@ -2544,8 +2546,7 @@ impl ObsidianApp {
 
         for item in batch {
             if let Some(alt) = &item.alt_jid {
-                acc.lid_pn_map.insert(item.jid.clone(), alt.clone());
-                acc.lid_pn_map.insert(alt.clone(), item.jid.clone());
+                record_lid_pn_pair(&mut acc.lid_pn_map, &item.jid, alt, false);
             }
             let resolved_name = if !item.is_group {
                 resolve_saved_name(
@@ -2568,11 +2569,7 @@ impl ObsidianApp {
                     existing.name = resolved_name.clone();
                     existing.initials = make_initials(&resolved_name);
                 }
-                if existing.alt_jid.is_none()
-                    && item.alt_jid.as_deref() != existing.wa_jid.as_deref()
-                {
-                    existing.alt_jid = item.alt_jid.clone();
-                }
+                assign_chat_alt_jid(existing, item.alt_jid.as_deref(), &acc.lid_pn_map);
                 if let Some(pn) =
                     best_phone_from_jids(existing.wa_jid.as_deref(), existing.alt_jid.as_deref())
                 {
@@ -2803,12 +2800,17 @@ impl ObsidianApp {
                     .unwrap_or_else(|| crate::live::format_unix_ts(last_ts).0);
                 let initials = make_initials(&resolved_name);
                 let seed = hash_seed(&item.jid);
-                let phone = best_phone_from_jids(Some(&item.jid), item.alt_jid.as_deref())
+                let valid_alt = item
+                    .alt_jid
+                    .as_deref()
+                    .filter(|a| !item.is_group && is_valid_lid_pn_pair(&item.jid, a))
+                    .map(normalize_jid_key);
+                let phone = best_phone_from_jids(Some(&item.jid), valid_alt.as_deref())
                     .unwrap_or_else(|| crate::live::friendly_jid_name(&item.jid));
                 acc.chats.push(Chat {
                     id: new_chat_id,
                     wa_jid: Some(item.jid),
-                    alt_jid: item.alt_jid,
+                    alt_jid: valid_alt,
                     name: resolved_name,
                     nickname: None,
                     initials,
@@ -2831,6 +2833,7 @@ impl ObsidianApp {
                     muted_until_secs: None,
                     archived: item.archived,
                     favorite: false,
+                    favorite_order: 0,
                     notes: String::new(),
                     folders: Vec::new(),
                     pinned_message_id: None,
@@ -2902,15 +2905,13 @@ impl ObsidianApp {
                 acc.live_synced = true;
             }
             if let Some(alt) = &alt_jid {
-                acc.lid_pn_map.insert(chat_jid.clone(), alt.clone());
-                acc.lid_pn_map.insert(alt.clone(), chat_jid.clone());
+                record_lid_pn_pair(&mut acc.lid_pn_map, &chat_jid, alt, false);
             }
             let acc_name = acc.name.clone();
             if !lm.outgoing {
                 if let Some(sj) = lm.sender_jid.as_deref() {
                     if let Some(sa) = lm.sender_alt_jid.as_deref() {
-                        acc.lid_pn_map.insert(sj.to_owned(), sa.to_owned());
-                        acc.lid_pn_map.insert(sa.to_owned(), sj.to_owned());
+                        record_lid_pn_pair(&mut acc.lid_pn_map, sj, sa, false);
                     }
                     if !lm.sender.trim().is_empty() && !looks_like_raw_number(&lm.sender) {
                         acc.contact_names
@@ -2956,14 +2957,18 @@ impl ObsidianApp {
                     };
                     let initials = make_initials(&resolved_name);
                     let seed = hash_seed(&chat_jid);
-                    let phone = best_phone_from_jids(Some(&chat_jid), alt_jid.as_deref())
+                    let valid_alt = alt_jid
+                        .as_deref()
+                        .filter(|a| !is_group && is_valid_lid_pn_pair(&chat_jid, a))
+                        .map(normalize_jid_key);
+                    let phone = best_phone_from_jids(Some(&chat_jid), valid_alt.as_deref())
                         .unwrap_or_else(|| crate::live::friendly_jid_name(&chat_jid));
                     acc.chats.insert(
                         0,
                         Chat {
                             id: new_chat_id,
                             wa_jid: Some(chat_jid.clone()),
-                            alt_jid: alt_jid.clone(),
+                            alt_jid: valid_alt,
                             name: resolved_name,
                             nickname: None,
                             initials,
@@ -2986,6 +2991,7 @@ impl ObsidianApp {
                             muted_until_secs: None,
                             archived: false,
                             favorite: false,
+                            favorite_order: 0,
                             notes: String::new(),
                             folders: Vec::new(),
                             pinned_message_id: None,
@@ -3006,14 +3012,8 @@ impl ObsidianApp {
                 };
 
             let chat = &mut acc.chats[idx];
-            if chat.alt_jid.is_none() {
-                if let Some(alt) = alt_jid.as_ref() {
-                    if chat.wa_jid.as_deref() != Some(alt.as_str()) {
-                        chat.alt_jid = Some(alt.clone());
-                    }
-                } else if chat.wa_jid.as_deref() != Some(chat_jid.as_str()) {
-                    chat.alt_jid = Some(chat_jid.clone());
-                }
+            if !assign_chat_alt_jid(chat, alt_jid.as_deref(), &acc.lid_pn_map) {
+                assign_chat_alt_jid(chat, Some(chat_jid.as_str()), &acc.lid_pn_map);
             }
             if !lm.wa_id.is_empty()
                 && chat
@@ -4525,6 +4525,30 @@ impl ObsidianApp {
 
     pub fn mute_chat_for(&mut self, chat_id: u64, duration_secs: Option<i64>) {
         self.mute_chat_for_account(self.active_account_id, chat_id, duration_secs);
+    }
+
+    pub fn toggle_chat_favorite(&mut self, account_id: u64, chat_id: u64) {
+        if toggle_favorite_in_accounts(&mut self.accounts, account_id, chat_id) {
+            self.dirty = true;
+        }
+    }
+
+    pub fn move_favorite_chat(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        delta: isize,
+        scoped_account_id: Option<u64>,
+    ) {
+        if move_favorite_in_accounts(
+            &mut self.accounts,
+            account_id,
+            chat_id,
+            delta,
+            scoped_account_id,
+        ) {
+            self.dirty = true;
+        }
     }
 
     pub fn mute_chat_for_account(
@@ -6881,6 +6905,7 @@ impl ObsidianApp {
                             muted_until_secs: None,
                             archived: false,
                             favorite: true,
+                            favorite_order: 1,
                             notes: String::new(),
                             folders: Vec::new(),
                             pinned_message_id: None,
@@ -7986,6 +8011,7 @@ impl ObsidianApp {
                         muted_until_secs: None,
                         archived: false,
                         favorite: false,
+                        favorite_order: 0,
                         notes: String::new(),
                         folders: Vec::new(),
                         pinned_message_id: None,
@@ -8875,6 +8901,7 @@ fn evict_lru_entries<V>(
 
 /// Merges duplicate chats that refer to the same contact under both `@lid` and `@s.whatsapp.net`.
 fn merge_duplicate_chats(acc: &mut Account) {
+    sanitize_account_lid_pn_state(acc);
     let mut i = 0;
     while i < acc.chats.len() {
         let (jid_i, alt_i) = (acc.chats[i].wa_jid.clone(), acc.chats[i].alt_jid.clone());
@@ -8890,14 +8917,8 @@ fn merge_duplicate_chats(acc: &mut Account) {
                 if acc.active_chat_id == Some(dup.id) {
                     acc.active_chat_id = Some(primary.id);
                 }
-                if primary.alt_jid.is_none() {
-                    if let Some(dj) = dup.wa_jid.as_ref() {
-                        if primary.wa_jid.as_deref() != Some(dj.as_str()) {
-                            primary.alt_jid = Some(dj.clone());
-                        }
-                    } else if dup.alt_jid.is_some() {
-                        primary.alt_jid = dup.alt_jid.clone();
-                    }
+                if !assign_chat_alt_jid(primary, dup.wa_jid.as_deref(), &acc.lid_pn_map) {
+                    assign_chat_alt_jid(primary, dup.alt_jid.as_deref(), &acc.lid_pn_map);
                 }
                 for m in dup.messages {
                     let already = m
@@ -8929,6 +8950,9 @@ fn merge_duplicate_chats(acc: &mut Account) {
                     primary.muted_until_secs = dup.muted_until_secs;
                 }
                 primary.favorite |= dup.favorite;
+                if primary.favorite_order == 0 && dup.favorite_order > 0 {
+                    primary.favorite_order = dup.favorite_order;
+                }
                 if primary.read_receipt_mode == crate::model::ReadReceiptMode::Default {
                     primary.read_receipt_mode = dup.read_receipt_mode;
                 }
@@ -8971,24 +8995,108 @@ fn chat_matches_jid(
     lid_pn_map: &HashMap<String, String>,
 ) -> bool {
     let norm_jid = normalize_jid_key(jid);
-    let norm_alt = alt_jid.map(normalize_jid_key);
-    let mapped = lid_pn_map
-        .get(jid)
-        .or_else(|| lid_pn_map.get(&norm_jid))
-        .map(|s| normalize_jid_key(s));
-    let mapped_alt = alt_jid
-        .and_then(|a| lid_pn_map.get(a))
-        .or_else(|| norm_alt.as_deref().and_then(|a| lid_pn_map.get(a)))
-        .map(|s| normalize_jid_key(s));
-    let check = |candidate: Option<&str>| {
-        let Some(c) = candidate else { return false };
-        let nc = normalize_jid_key(c);
-        nc == norm_jid
-            || norm_alt.as_deref() == Some(nc.as_str())
-            || mapped.as_deref() == Some(nc.as_str())
-            || mapped_alt.as_deref() == Some(nc.as_str())
+    let jid_is_group = norm_jid.ends_with("@g.us");
+    if chat.is_group != jid_is_group {
+        return false;
+    }
+    if chat.is_group {
+        return chat
+            .wa_jid
+            .as_deref()
+            .is_some_and(|w| normalize_jid_key(w) == norm_jid);
+    }
+
+    let mut chat_pn: Option<String> = None;
+    let mut chat_lid: Option<String> = None;
+    for cand in [chat.wa_jid.as_deref(), chat.alt_jid.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let nk = normalize_jid_key(cand);
+        if is_pn_jid(&nk) && chat_pn.is_none() {
+            chat_pn = Some(nk);
+        } else if is_lid_jid(&nk) && chat_lid.is_none() {
+            chat_lid = Some(nk);
+        }
+    }
+
+    let valid_alt = alt_jid.filter(|a| is_valid_lid_pn_pair(&norm_jid, a));
+    let mut in_pn: Option<String> = None;
+    let mut in_lid: Option<String> = None;
+    for cand in [Some(norm_jid.as_str()), valid_alt]
+        .into_iter()
+        .flatten()
+    {
+        let nk = normalize_jid_key(cand);
+        if is_pn_jid(&nk) && in_pn.is_none() {
+            in_pn = Some(nk);
+        } else if is_lid_jid(&nk) && in_lid.is_none() {
+            in_lid = Some(nk);
+        }
+    }
+
+    if let (Some(cp), Some(ip)) = (&chat_pn, &in_pn) {
+        if cp != ip {
+            return false;
+        }
+    }
+    if let (Some(cl), Some(il)) = (&chat_lid, &in_lid) {
+        if cl != il {
+            return false;
+        }
+    }
+
+    if let (Some(cp), Some(ip)) = (&chat_pn, &in_pn) {
+        if cp == ip {
+            return true;
+        }
+    }
+    if let (Some(cl), Some(il)) = (&chat_lid, &in_lid) {
+        if cl == il {
+            return true;
+        }
+    }
+
+    let lookup = |key: &str| -> Option<String> {
+        lid_pn_map
+            .get(key)
+            .or_else(|| {
+                let nk = normalize_jid_key(key);
+                lid_pn_map
+                    .iter()
+                    .find_map(|(k, v)| (normalize_jid_key(k) == nk).then_some(v))
+            })
+            .map(|v| normalize_jid_key(v))
     };
-    check(chat.wa_jid.as_deref()) || check(chat.alt_jid.as_deref())
+
+    if let (Some(cp), Some(il)) = (&chat_pn, &in_lid) {
+        let via_pn = lookup(cp);
+        let via_lid = lookup(il);
+        if via_pn.as_deref().is_some_and(|ml| ml != il.as_str()) {
+            return false;
+        }
+        if via_lid.as_deref().is_some_and(|mp| mp != cp.as_str()) {
+            return false;
+        }
+        return via_pn.as_deref() == Some(il.as_str())
+            || via_lid.as_deref() == Some(cp.as_str());
+    }
+    if let (Some(cl), Some(ip)) = (&chat_lid, &in_pn) {
+        let via_lid = lookup(cl);
+        let via_pn = lookup(ip);
+        if via_lid.as_deref().is_some_and(|mp| mp != ip.as_str()) {
+            return false;
+        }
+        if via_pn.as_deref().is_some_and(|ml| ml != cl.as_str()) {
+            return false;
+        }
+        return via_lid.as_deref() == Some(ip.as_str())
+            || via_pn.as_deref() == Some(cl.as_str());
+    }
+
+    chat.wa_jid
+        .as_deref()
+        .is_some_and(|w| normalize_jid_key(w) == norm_jid)
 }
 
 fn sender_color_for_key(key: &str) -> egui::Color32 {
@@ -9389,6 +9497,87 @@ fn refresh_group_message_senders(acc: &mut Account) {
     }
 }
 
+pub(crate) fn favorite_sort_key(chat: &Chat) -> (bool, i64, std::cmp::Reverse<i64>) {
+    (
+        chat.favorite_order <= 0,
+        chat.favorite_order,
+        std::cmp::Reverse(chat.last_timestamp_secs),
+    )
+}
+
+pub(crate) fn toggle_favorite_in_accounts(
+    accounts: &mut [Account],
+    account_id: u64,
+    chat_id: u64,
+) -> bool {
+    let next_order = accounts
+        .iter()
+        .flat_map(|a| a.chats.iter())
+        .map(|c| c.favorite_order)
+        .max()
+        .unwrap_or(0)
+        .max(0)
+        + 1;
+    if let Some(chat) = accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+        .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+    {
+        chat.favorite = !chat.favorite;
+        chat.favorite_order = if chat.favorite { next_order } else { 0 };
+        return true;
+    }
+    false
+}
+
+pub(crate) fn move_favorite_in_accounts(
+    accounts: &mut [Account],
+    account_id: u64,
+    chat_id: u64,
+    delta: isize,
+    scoped_account_id: Option<u64>,
+) -> bool {
+    let mut items: Vec<(u64, u64, (bool, i64, std::cmp::Reverse<i64>))> = Vec::new();
+    for acc in accounts.iter() {
+        if !acc.enabled
+            || acc.provider.is_web_app()
+            || scoped_account_id.is_some_and(|sid| acc.id != sid)
+        {
+            continue;
+        }
+        for c in &acc.chats {
+            if !c.archived && c.favorite {
+                items.push((acc.id, c.id, favorite_sort_key(c)));
+            }
+        }
+    }
+    items.sort_by_key(|item| item.2);
+    let Some(pos) = items
+        .iter()
+        .position(|&(aid, cid, _)| aid == account_id && cid == chat_id)
+    else {
+        return false;
+    };
+    if items.len() <= 1 {
+        return false;
+    }
+    let new_pos = (pos as isize + delta).clamp(0, items.len() as isize - 1) as usize;
+    if new_pos == pos {
+        return false;
+    }
+    items.swap(pos, new_pos);
+    for (idx, (aid, cid, _)) in items.into_iter().enumerate() {
+        if let Some(c) = accounts
+            .iter_mut()
+            .find(|a| a.id == aid)
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == cid))
+        {
+            c.favorite_order = (idx + 1) as i64;
+        }
+    }
+    true
+}
+
 fn normalize_jid_key(jid: &str) -> String {
     if let Some((user, domain)) = jid.split_once('@') {
         let base_user = user.split(':').next().unwrap_or(user);
@@ -9396,6 +9585,209 @@ fn normalize_jid_key(jid: &str) -> String {
     } else {
         jid.to_owned()
     }
+}
+
+fn is_pn_jid(jid: &str) -> bool {
+    let k = normalize_jid_key(jid);
+    k.strip_suffix("@s.whatsapp.net")
+        .is_some_and(|u| !u.is_empty())
+}
+
+fn is_lid_jid(jid: &str) -> bool {
+    let k = normalize_jid_key(jid);
+    k.strip_suffix("@lid").is_some_and(|u| !u.is_empty())
+}
+
+fn is_valid_lid_pn_pair(a: &str, b: &str) -> bool {
+    (is_pn_jid(a) && is_lid_jid(b)) || (is_lid_jid(a) && is_pn_jid(b))
+}
+
+fn record_lid_pn_pair(
+    lid_pn_map: &mut HashMap<String, String>,
+    a: &str,
+    b: &str,
+    overwrite: bool,
+) -> bool {
+    if !is_valid_lid_pn_pair(a, b) {
+        return false;
+    }
+    let na = normalize_jid_key(a);
+    let nb = normalize_jid_key(b);
+    let prev_b = lid_pn_map.get(&na).map(|s| normalize_jid_key(s));
+    let prev_a = lid_pn_map.get(&nb).map(|s| normalize_jid_key(s));
+    if prev_b.as_deref() == Some(nb.as_str()) && prev_a.as_deref() == Some(na.as_str()) {
+        return false;
+    }
+    if !overwrite
+        && (prev_b.as_deref().is_some_and(|p| p != nb)
+            || prev_a.as_deref().is_some_and(|p| p != na))
+    {
+        return false;
+    }
+    if let Some(old_b) = prev_b {
+        if old_b != nb {
+            lid_pn_map.remove(&old_b);
+        }
+    }
+    if let Some(old_a) = prev_a {
+        if old_a != na {
+            lid_pn_map.remove(&old_a);
+        }
+    }
+    lid_pn_map.insert(na.clone(), nb.clone());
+    lid_pn_map.insert(nb, na);
+    true
+}
+
+fn assign_chat_alt_jid(
+    chat: &mut Chat,
+    candidate: Option<&str>,
+    lid_pn_map: &HashMap<String, String>,
+) -> bool {
+    if chat.is_group {
+        if chat.alt_jid.is_some() {
+            chat.alt_jid = None;
+            return true;
+        }
+        return false;
+    }
+    let Some(cand_raw) = candidate else {
+        return false;
+    };
+    let Some(wj_raw) = chat.wa_jid.as_deref() else {
+        return false;
+    };
+    let cand = normalize_jid_key(cand_raw);
+    let wj = normalize_jid_key(wj_raw);
+    if !is_valid_lid_pn_pair(&wj, &cand) {
+        return false;
+    }
+    if let Some(existing_alt) = chat.alt_jid.as_deref() {
+        let norm_existing = normalize_jid_key(existing_alt);
+        if norm_existing == cand {
+            return false;
+        }
+        if is_valid_lid_pn_pair(&wj, &norm_existing) {
+            return false;
+        }
+    }
+    if let Some(mapped_owner) = lid_pn_map.get(&cand).map(|s| normalize_jid_key(s)) {
+        if mapped_owner != wj {
+            return false;
+        }
+    }
+    if let Some(mapped_alt) = lid_pn_map.get(&wj).map(|s| normalize_jid_key(s)) {
+        if mapped_alt != cand {
+            return false;
+        }
+    }
+    chat.alt_jid = Some(cand);
+    true
+}
+
+/// Repairs poisoned `@lid <-> @s.whatsapp.net` mappings and DM `alt_jid`s from earlier builds
+/// where outgoing `sender_alt` fallback could stamp the user's own LID onto other contacts.
+fn sanitize_account_lid_pn_state(acc: &mut Account) -> bool {
+    let mut pn_partners: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut lid_partners: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (k, v) in &acc.lid_pn_map {
+        if is_valid_lid_pn_pair(k, v) {
+            let (pn, lid) = if is_pn_jid(k) {
+                (normalize_jid_key(k), normalize_jid_key(v))
+            } else {
+                (normalize_jid_key(v), normalize_jid_key(k))
+            };
+            pn_partners.entry(pn.clone()).or_default().insert(lid.clone());
+            lid_partners.entry(lid).or_default().insert(pn);
+        }
+    }
+
+    for chat in &acc.chats {
+        if chat.is_group {
+            continue;
+        }
+        if let (Some(w), Some(a)) = (chat.wa_jid.as_deref(), chat.alt_jid.as_deref()) {
+            if is_valid_lid_pn_pair(w, a) {
+                let (pn, lid) = if is_pn_jid(w) {
+                    (normalize_jid_key(w), normalize_jid_key(a))
+                } else {
+                    (normalize_jid_key(a), normalize_jid_key(w))
+                };
+                pn_partners.entry(pn.clone()).or_default().insert(lid.clone());
+                lid_partners.entry(lid).or_default().insert(pn);
+            }
+        }
+    }
+
+    let ambiguous_pns: HashSet<String> = pn_partners
+        .iter()
+        .filter(|(_, lids)| lids.len() > 1)
+        .map(|(pn, _)| pn.clone())
+        .collect();
+    let ambiguous_lids: HashSet<String> = lid_partners
+        .iter()
+        .filter(|(_, pns)| pns.len() > 1)
+        .map(|(lid, _)| lid.clone())
+        .collect();
+
+    let mut clean_map = HashMap::new();
+    for (pn, lids) in &pn_partners {
+        if ambiguous_pns.contains(pn) || lids.len() != 1 {
+            continue;
+        }
+        if let Some(lid) = lids.iter().next() {
+            if ambiguous_lids.contains(lid)
+                || lid_partners.get(lid).is_some_and(|pns| pns.len() != 1)
+            {
+                continue;
+            }
+            clean_map.insert(pn.clone(), lid.clone());
+            clean_map.insert(lid.clone(), pn.clone());
+        }
+    }
+
+    let mut changed = clean_map != acc.lid_pn_map;
+    acc.lid_pn_map = clean_map;
+
+    for chat in &mut acc.chats {
+        if chat.is_group {
+            if chat.alt_jid.take().is_some() {
+                changed = true;
+            }
+            continue;
+        }
+        if let Some(alt) = chat.alt_jid.as_deref() {
+            let norm_alt = normalize_jid_key(alt);
+            let valid = chat
+                .wa_jid
+                .as_deref()
+                .is_some_and(|w| is_valid_lid_pn_pair(w, &norm_alt));
+            let poisoned = !valid
+                || ambiguous_lids.contains(&norm_alt)
+                || ambiguous_pns.contains(&norm_alt)
+                || chat.wa_jid.as_deref().is_some_and(|w| {
+                    let nw = normalize_jid_key(w);
+                    ambiguous_pns.contains(&nw) || ambiguous_lids.contains(&nw)
+                });
+            if poisoned {
+                chat.alt_jid = None;
+                chat.phone = best_phone_from_jids(chat.wa_jid.as_deref(), None)
+                    .unwrap_or_else(|| {
+                        chat.wa_jid
+                            .as_deref()
+                            .map(crate::live::friendly_jid_name)
+                            .unwrap_or_default()
+                    });
+                changed = true;
+            } else if norm_alt != alt {
+                chat.alt_jid = Some(norm_alt);
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 fn jid_user_digits(jid: &str) -> String {
@@ -10027,6 +10419,7 @@ mod perf_tests {
             muted_until_secs: None,
             archived: false,
             favorite: false,
+            favorite_order: 0,
             notes: String::new(),
             folders: vec!["Work".to_owned()],
             pinned_message_id: None,
@@ -10128,6 +10521,7 @@ mod perf_tests {
             muted_until_secs: None,
             archived: false,
             favorite: false,
+            favorite_order: 0,
             notes: String::new(),
             folders: Vec::new(),
             pinned_message_id: None,
@@ -10160,5 +10554,238 @@ mod perf_tests {
             Some(1_700_000_010)
         );
         assert!(!m.read_at.contains_key("10000002@lid"));
+    }
+
+    #[test]
+    fn chat_matches_jid_rejects_domain_conflicts_even_when_alt_jid_collides() {
+        let chat = Chat {
+            id: 1,
+            wa_jid: Some("905551112233@s.whatsapp.net".to_owned()),
+            alt_jid: Some("999000111@lid".to_owned()),
+            name: "Alice".to_owned(),
+            nickname: None,
+            initials: "AL".to_owned(),
+            phone: "+905551112233".to_owned(),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 0,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "999000111@lid".to_owned(),
+            "905554445566@s.whatsapp.net".to_owned(),
+        );
+        // Different phone number must NEVER match Alice even if both mention the same alt_jid.
+        assert!(!chat_matches_jid(
+            &chat,
+            "905554445566@s.whatsapp.net",
+            Some("999000111@lid"),
+            &map
+        ));
+        // Same phone number still matches.
+        assert!(chat_matches_jid(
+            &chat,
+            "905551112233:2@s.whatsapp.net",
+            Some("999000111@lid"),
+            &map
+        ));
+    }
+
+    #[test]
+    fn sanitize_account_lid_pn_state_heals_poisoned_shared_alt_jid_and_map() {
+        let mk_dm = |id: u64, wj: &str, alt: Option<&str>| Chat {
+            id,
+            wa_jid: Some(wj.to_owned()),
+            alt_jid: alt.map(str::to_owned),
+            name: format!("Contact {id}"),
+            nickname: None,
+            initials: "CT".to_owned(),
+            phone: String::new(),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: id as u32,
+            last_timestamp_secs: 0,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mut acc = Account {
+            id: 1,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: "+905550000000".to_owned(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::from([
+                ("999000111@lid".to_owned(), "905554445566@s.whatsapp.net".to_owned()),
+                ("905551112233@s.whatsapp.net".to_owned(), "999000111@lid".to_owned()),
+                ("10000002@lid".to_owned(), "905557778899@s.whatsapp.net".to_owned()),
+            ]),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![
+                mk_dm(1, "905551112233@s.whatsapp.net", Some("999000111@lid")),
+                mk_dm(2, "905554445566@s.whatsapp.net", Some("999000111@lid")),
+                mk_dm(3, "905557778899@s.whatsapp.net", Some("10000002@lid")),
+            ],
+            active_chat_id: Some(1),
+        };
+        assert!(sanitize_account_lid_pn_state(&mut acc));
+        // Colliding LID 999000111@lid is stripped from both poisoned chats and from lid_pn_map,
+        // while clean 1-to-1 pair (chat 3 / 10000002@lid) stays intact.
+        assert_eq!(acc.chats[0].alt_jid, None);
+        assert_eq!(acc.chats[1].alt_jid, None);
+        assert_eq!(acc.chats[2].alt_jid.as_deref(), Some("10000002@lid"));
+        assert!(!acc.lid_pn_map.contains_key("999000111@lid"));
+        assert_eq!(
+            acc.lid_pn_map.get("10000002@lid").map(String::as_str),
+            Some("905557778899@s.whatsapp.net")
+        );
+    }
+
+    #[test]
+    fn toggle_chat_favorite_and_reorder_preserves_beeper_order() {
+        let mk_chat = |id: u64, ts: i64| Chat {
+            id,
+            wa_jid: Some(format!("9055500000{id}@s.whatsapp.net")),
+            alt_jid: None,
+            name: format!("Friend {id}"),
+            nickname: None,
+            initials: format!("F{id}"),
+            phone: format!("+9055500000{id}"),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: id as u32,
+            last_timestamp_secs: ts,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mut accounts = vec![Account {
+            id: 1,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: String::new(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![mk_chat(1, 100), mk_chat(2, 200), mk_chat(3, 300)],
+            active_chat_id: Some(1),
+        }];
+
+        assert!(toggle_favorite_in_accounts(&mut accounts, 1, 1));
+        assert!(toggle_favorite_in_accounts(&mut accounts, 1, 2));
+        assert!(toggle_favorite_in_accounts(&mut accounts, 1, 3));
+        assert_eq!(accounts[0].chats[0].favorite_order, 1);
+        assert_eq!(accounts[0].chats[1].favorite_order, 2);
+        assert_eq!(accounts[0].chats[2].favorite_order, 3);
+
+        // Move chat 3 left -> order becomes [1, 3, 2].
+        assert!(move_favorite_in_accounts(&mut accounts, 1, 3, -1, Some(1)));
+        let mut ordered: Vec<(u64, i64)> = accounts[0]
+            .chats
+            .iter()
+            .filter(|c| c.favorite)
+            .map(|c| (c.id, c.favorite_order))
+            .collect();
+        ordered.sort_by_key(|x| x.1);
+        assert_eq!(
+            ordered.into_iter().map(|x| x.0).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        // Moving past the left edge is a no-op.
+        assert!(!move_favorite_in_accounts(&mut accounts, 1, 1, -1, Some(1)));
+
+        // Unfavoriting clears both favorite flag and favorite_order.
+        assert!(toggle_favorite_in_accounts(&mut accounts, 1, 3));
+        assert!(!accounts[0].chats[2].favorite);
+        assert_eq!(accounts[0].chats[2].favorite_order, 0);
     }
 }

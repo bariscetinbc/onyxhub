@@ -2,6 +2,15 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.1.0
+
+### Beeper-Style Favorites Bar, Routing Fix & Mobile Bubble Layout Fix
+- **Beeper-Style Favorites Bar (Desktop & Mobile)**: Added a horizontal circular-avatar Favorites bar pinned at the top of the desktop and mobile inboxes with unread badges, active/unread accent rings, account badges, one-tap opening, and gold star indicators in the chat list. Added right-click and long-press sheet actions to star/unstar chats and move favorite avatars left or right with saved custom ordering.
+- **DM Routing & Contact Identity Fix**: Removed cross-fallback between `sender_alt` and `recipient_alt` on 1:1 DM events so the user's own LID is never stamped onto another contact, enforced strict 1-to-1 `@lid <-> @s.whatsapp.net` domain-conflict guards, and added automatic startup repair for previously crossed contact links.
+- **Mobile Outgoing Bubble Right-Edge Fix**: Locked conversation scroll canvas and message row widths, accounted for bubble padding and edited/reply metadata widths, and clamped long quoted reply labels so outgoing bubbles and timestamps no longer clip off the right side of the screen.
+
+---
+
 ## v3.0.5
 
 ### Android High-DPI & Tall-Screen Scaling Fix (Poco F8 Ultra / HyperOS)

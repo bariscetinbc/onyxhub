@@ -617,6 +617,8 @@ pub struct Chat {
     pub archived: bool,
     pub favorite: bool,
     #[serde(default)]
+    pub favorite_order: i64,
+    #[serde(default)]
     pub notes: String,
     #[serde(default)]
     pub folders: Vec<String>,

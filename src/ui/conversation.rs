@@ -430,13 +430,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             })
                             .clicked()
                         {
-                            if let Some(c) = app
-                                .active_account_mut()
-                                .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
-                            {
-                                c.favorite = !c.favorite;
-                                app.dirty = true;
-                            }
+                            let aid = app.active_account_id;
+                            app.toggle_chat_favorite(aid, chat_id);
                             ui.close();
                         }
                     });
@@ -3208,6 +3203,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let scroll_out = ScrollArea::vertical()
                 .id_salt(("conv-scroll", chat_id))
                 .auto_shrink([false, false])
+                .max_width(outer_avail_w.max(1.0))
                 .stick_to_bottom(true)
                 .animated(conv_scroll_animated)
                 .show_viewport(ui, |ui, viewport| {
@@ -3215,6 +3211,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     Frame::new()
                         .inner_margin(Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
+                            ui.set_min_width(inner_avail_w);
+                            ui.set_max_width(inner_avail_w);
                             if slide_offset > 0.1 {
                                 ui.add_space(slide_offset);
                             }
@@ -4308,7 +4306,13 @@ fn render_message_row(
         || link_preview.is_some();
     let show_sender_header = is_group && !msg.outgoing && !same_as_prev_sender;
 
-    ui.with_layout(egui::Layout::top_down(outer_align), |ui| {
+    let row_w = ui.available_width().max(1.0);
+    let max_w = max_w.min((row_w - 4.0).max(120.0));
+    ui.allocate_ui_with_layout(
+        vec2(row_w, 0.0),
+        egui::Layout::top_down(outer_align),
+        |ui| {
+            ui.set_max_width(row_w);
         let has_media_card = crate::app::is_gallery_media(msg) || media_tex.is_some();
         let needs_text_bubble = !has_media_card
             || !msg.body.trim().is_empty()
@@ -4582,16 +4586,17 @@ fn render_message_row(
             && msg.reply_to.is_none()
             && msg.attachment.is_none()
             && msg.voice_note.is_none();
-        let meta_w = 34.0
-            + if msg.edited { 34.0 } else { 0.0 }
-            + if msg.outgoing { 18.0 } else { 0.0 }
-            + if msg.starred { 12.0 } else { 0.0 };
+        let content_max_w = (max_w - 22.0).max(120.0);
+        let meta_w = 40.0
+            + if msg.edited { 40.0 } else { 0.0 }
+            + if msg.outgoing { 24.0 } else { 0.0 }
+            + if msg.starred { 16.0 } else { 0.0 };
         let (sender_header_w, sender_header_info) = if show_sender_header {
             let (sname, scol) = match resolved_sender {
                 Some((n, c)) => (n.as_str(), *c),
                 None => (msg.sender.as_str(), palette.accent),
             };
-            let w = measure_message_text_layout(ui, sname, 11.5, max_w).0 + 4.0;
+            let w = measure_message_text_layout(ui, sname, 11.5, content_max_w).0 + 4.0;
             (w, Some((sname, scol)))
         } else {
             (0.0, None)
@@ -4599,26 +4604,37 @@ fn render_message_row(
         let (body_max_w, _body_last_w, body_lines) = if let Some(clusters) = &emoji_only {
             (clusters.len() as f32 * 38.0, clusters.len() as f32 * 38.0, 1)
         } else {
-            measure_message_text_layout(ui, &msg.body, msg_font_size, (max_w - 4.0).max(80.0))
+            measure_message_text_layout(
+                ui,
+                &msg.body,
+                msg_font_size,
+                (content_max_w - 4.0).max(80.0),
+            )
         };
         let can_inline_meta = is_plain_text_bubble
             && !msg.body.trim().is_empty()
             && body_lines == 1
-            && body_max_w + meta_w + 14.0 <= max_w;
+            && body_max_w + meta_w + 14.0 <= content_max_w;
+        let reply_inline_meta = msg.reply_to.is_some()
+            && link_preview.is_none()
+            && !msg.body.contains('\n')
+            && body_lines == 1
+            && body_max_w + meta_w + 18.0 <= content_max_w;
         let snug_w = if can_inline_meta {
             (body_max_w + meta_w + 14.0)
                 .max(sender_header_w)
-                .clamp(64.0_f32.min(max_w), max_w)
+                .clamp(64.0_f32.min(content_max_w), content_max_w)
         } else if is_plain_text_bubble && !msg.body.trim().is_empty() {
             (body_max_w + 10.0)
                 .max(sender_header_w)
                 .max(meta_w + 16.0)
-                .clamp(72.0_f32.min(max_w), max_w)
+                .clamp(72.0_f32.min(content_max_w), content_max_w)
         } else if let Some(reply) = &msg.reply_to
             && msg.attachment.is_none()
             && msg.voice_note.is_none()
             && !has_rich_card
         {
+            let reply_text_cap = (content_max_w - 36.0).max(80.0);
             let reply_author_w = ui
                 .painter()
                 .layout_no_wrap(
@@ -4627,21 +4643,23 @@ fn render_message_row(
                     Color32::WHITE,
                 )
                 .size()
-                .x;
-            let (reply_prev_w, _, _) = measure_message_text_layout(
-                ui,
-                &reply.preview,
-                11.5,
-                (max_w - 44.0).max(100.0),
-            );
-            let reply_box_w = reply_author_w.max(reply_prev_w) + 34.0;
-            body_max_w
+                .x
+                .min(reply_text_cap);
+            let (reply_prev_w, _, _) =
+                measure_message_text_layout(ui, &reply.preview, 11.5, reply_text_cap);
+            let reply_box_w = reply_author_w.max(reply_prev_w.min(reply_text_cap)) + 34.0;
+            let body_needed_w = if reply_inline_meta {
+                body_max_w + meta_w + 18.0
+            } else {
+                body_max_w + 10.0
+            };
+            body_needed_w
                 .max(reply_box_w)
                 .max(sender_header_w)
                 .max(meta_w + 18.0)
-                .clamp(140.0_f32.min(max_w), max_w)
+                .clamp(140.0_f32.min(content_max_w), content_max_w)
         } else {
-            max_w
+            content_max_w
         };
 
         let inline_row_h = if emoji_only.is_some() {
@@ -4747,9 +4765,10 @@ fn render_message_row(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
-                                    ui.set_width(
-                                        (snug_w - 16.0).clamp(120.0, (max_w - 20.0).max(120.0)),
-                                    );
+                                    let reply_inner_w = (snug_w - 16.0)
+                                        .clamp(80.0, (content_max_w - 16.0).max(80.0));
+                                    let reply_text_w = (reply_inner_w - 14.0).max(60.0);
+                                    ui.set_width(reply_inner_w);
                                     ui.horizontal(|ui| {
                                         let (bar, _) =
                                             ui.allocate_exact_size(vec2(3.0, 28.0), Sense::hover());
@@ -4759,20 +4778,21 @@ fn render_message_row(
                                             Color32::from_rgb(0xd4, 0x62, 0x9b),
                                         );
                                         ui.vertical(|ui| {
+                                            ui.set_max_width(reply_text_w);
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             render_singleline_emoji_strong(
                                                 ui,
                                                 &reply.author,
                                                 11.5,
                                                 Color32::from_rgb(0xe0, 0x7b, 0xae),
-                                                (snug_w - 42.0).max(120.0),
+                                                reply_text_w,
                                             );
                                             render_singleline_emoji_label(
                                                 ui,
                                                 &reply.preview,
                                                 11.5,
                                                 palette.secondary,
-                                                (snug_w - 42.0).max(120.0),
+                                                reply_text_w,
                                             );
                                         });
                                     });
@@ -5296,15 +5316,12 @@ fn render_message_row(
                             || (msg.poll.is_some() && msg.body.starts_with("Poll:"));
 
                         if !msg.body.is_empty() && !suppress_plain_body {
-                            if msg.reply_to.is_some()
-                                && link_preview.is_none()
-                                && !msg.body.contains('\n')
-                                && msg.body.chars().count() <= 34
-                            {
+                            if reply_inline_meta {
                                 ui.allocate_ui_with_layout(
-                                    vec2(ui.available_width().max(meta_w + 40.0), inline_row_h),
+                                    vec2(snug_w.min(ui.available_width()).max(1.0), inline_row_h),
                                     egui::Layout::left_to_right(egui::Align::Min),
                                     |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         render_formatted_body(
                                             ui,
                                             palette,
@@ -5312,7 +5329,6 @@ fn render_message_row(
                                             msg_font_size,
                                             &mut link_hits,
                                         );
-                                        ui.add_space(16.0);
                                         render_inline_meta_aligned(
                                             ui,
                                             palette,
@@ -5410,7 +5426,7 @@ fn render_message_row(
                                         });
                                 }
                                 ui.allocate_ui_with_layout(
-                                    vec2(ui.available_width().max(meta_w), 14.0),
+                                    vec2(snug_w.min(ui.available_width()).max(1.0), 14.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         render_inline_meta_rtl(
@@ -5426,7 +5442,7 @@ fn render_message_row(
                             }
                         } else {
                             ui.allocate_ui_with_layout(
-                                vec2(ui.available_width().max(meta_w), 14.0),
+                                vec2(snug_w.min(ui.available_width()).max(1.0), 14.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     render_inline_meta_rtl(
@@ -6178,7 +6194,10 @@ fn render_singleline_emoji_label_styled(
         if strong {
             rt = rt.strong();
         }
-        ui.add(egui::Label::new(rt).truncate());
+        ui.scope(|ui| {
+            ui.set_max_width(max_width.max(40.0));
+            ui.add(egui::Label::new(rt).truncate());
+        });
         return;
     }
     let mut job = egui::text::LayoutJob::default();
@@ -7902,20 +7921,20 @@ fn show_contact_info_panel(
             "Sync",
         );
     }
-    if toggle_pin || toggle_fav {
+    if toggle_pin {
         let cid = chat.id;
         if let Some(c) = app
             .active_account_mut()
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == cid))
         {
-            if toggle_pin {
-                c.pinned = !c.pinned;
-            }
-            if toggle_fav {
-                c.favorite = !c.favorite;
-            }
+            c.pinned = !c.pinned;
             app.dirty = true;
         }
+    }
+    if toggle_fav {
+        let aid = app.active_account_id;
+        let cid = chat.id;
+        app.toggle_chat_favorite(aid, cid);
     }
     if let Some(secs) = set_disappearing {
         app.set_chat_disappearing(chat.id, secs);
@@ -8744,5 +8763,194 @@ mod bubble_layout_tests {
         assert_eq!(select_word_char_range("hi there", 2), (0, 2));
         let emoji_str = "👋 merhaba";
         assert_eq!(char_idx_to_utf16(emoji_str, 2), 3);
+    }
+
+    #[test]
+    fn mobile_outgoing_edited_reply_bubbles_never_clip_past_viewport_right() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(ThemeMode::Obsidian, 0.72, true);
+
+        let mk_msg = |id: u64, body: &str, edited: bool, reply_preview: Option<&str>| Message {
+            id,
+            wa_id: None,
+            sender: "Me".to_owned(),
+            sender_jid: None,
+            outgoing: true,
+            timestamp_secs: 1_700_000_000 + id as i64,
+            timestamp: "21:44".to_owned(),
+            date_header: None,
+            body: body.to_owned(),
+            status: crate::model::DeliveryStatus::Read,
+            edited,
+            starred: false,
+            reply_to: reply_preview.map(|p| crate::model::QuotedReply {
+                author: "Ahmet Aksoy".to_owned(),
+                preview: p.to_owned(),
+                accent_seed: 0,
+                wa_id: None,
+                participant: None,
+            }),
+            attachment: None,
+            voice_note: None,
+            media_caption: None,
+            media_path: None,
+            media_spec: None,
+            location: None,
+            contact_card: None,
+            poll: None,
+            voice_transcript: None,
+            translated_body: None,
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            played_by: Vec::new(),
+            delivered_at: std::collections::HashMap::new(),
+            read_at: std::collections::HashMap::new(),
+            played_at: std::collections::HashMap::new(),
+            direct_delivered_at: None,
+            direct_read_at: None,
+            direct_played_at: None,
+            reactions: Vec::new(),
+        };
+
+        let long_edited = mk_msg(
+            1,
+            "Evet ama ben de yeni hesapta kisa sureli devam edecegim gibi zaten bir sey olursa 12den yapayim mi",
+            true,
+            None,
+        );
+        let reply_pdf = mk_msg(
+            2,
+            "Tamam gonderdim bunu simdi kontrol eder misin",
+            true,
+            Some("File: ATK2026000004343 (1) (1).pdf"),
+        );
+        let short_ok = mk_msg(3, "Olur", false, None);
+        let msgs = [long_edited, reply_pdf, short_ok];
+
+        let viewport_w = 413.8_f32;
+        let pad_x = 10_i8;
+        let inner_avail_w = viewport_w - (pad_x as f32) * 2.0;
+        let max_bubble_w = (inner_avail_w * 0.84).min(360.0);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(viewport_w, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut scroll_content_w = 0.0_f32;
+        let mut max_shape_x = 0.0_f32;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    let scroll_out = ScrollArea::vertical()
+                        .id_salt("mobile-clip-regression")
+                        .auto_shrink([false, false])
+                        .max_width(viewport_w)
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(pad_x, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_avail_w);
+                                    ui.set_max_width(inner_avail_w);
+                                    for msg in &msgs {
+                                        let mut d1 = None;
+                                        let mut d2 = None;
+                                        let mut d3 = None;
+                                        let mut d4 = None;
+                                        let mut d5 = None;
+                                        let mut d6 = None;
+                                        let mut d7 = None;
+                                        let mut d8 = None;
+                                        let mut d9 = None;
+                                        let mut d10 = None;
+                                        let mut d11 = false;
+                                        let mut d12 = None;
+                                        let mut d13 = None;
+                                        let mut d14 = None;
+                                        let mut d15 = None;
+                                        let mut d16 = None;
+                                        let mut d17 = None;
+                                        let mut d18 = None;
+                                        let mut d19 = None;
+                                        let mut d20 = None;
+                                        let mut d21 = None;
+                                        let mut d22 = None;
+                                        let mut d23 = None;
+                                        render_message_row(
+                                            ui,
+                                            &palette,
+                                            msg,
+                                            None,
+                                            None,
+                                            false,
+                                            None,
+                                            false,
+                                            false,
+                                            max_bubble_w,
+                                            14.0,
+                                            BubbleStyle::Classic,
+                                            None,
+                                            0.0,
+                                            1.0,
+                                            &mut d1,
+                                            &mut d2,
+                                            &mut d3,
+                                            &mut d4,
+                                            &mut d5,
+                                            &mut d6,
+                                            &mut d7,
+                                            &mut d8,
+                                            &mut d9,
+                                            &mut d10,
+                                            &mut d11,
+                                            &mut d12,
+                                            &mut d13,
+                                            &mut d14,
+                                            &mut d15,
+                                            &mut d16,
+                                            &mut d17,
+                                            &mut d18,
+                                            &mut d19,
+                                            &mut d20,
+                                            &mut d21,
+                                            &mut d22,
+                                            &mut d23,
+                                            true,
+                                            true,
+                                            false,
+                                            None,
+                                            false,
+                                            false,
+                                            false,
+                                            true,
+                                        );
+                                    }
+                                });
+                        });
+                    scroll_content_w = scroll_out.content_size.x;
+                });
+        });
+        out.textures_delta.clear();
+        for clipped in &out.shapes {
+            let bb = clipped.shape.visual_bounding_rect();
+            if bb.is_positive() {
+                max_shape_x = max_shape_x.max(bb.max.x);
+            }
+        }
+        assert!(
+            scroll_content_w <= viewport_w + 1.0,
+            "scroll canvas width {} exceeded mobile viewport {} (right-edge clipping regression)",
+            scroll_content_w,
+            viewport_w
+        );
+        assert!(
+            max_shape_x <= viewport_w + 1.0,
+            "rendered bubble shape right edge {} exceeded mobile viewport {}",
+            max_shape_x,
+            viewport_w
+        );
     }
 }

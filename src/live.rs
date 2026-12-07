@@ -4303,27 +4303,25 @@ impl EventHandler for BridgeEventHandler {
                     }
                     let outgoing = inbound.info.source.is_from_me;
                     let is_group = inbound.info.source.is_group;
-                    let alt_jid = if is_group {
-                        None
-                    } else if outgoing {
-                        inbound
-                            .info
-                            .source
-                            .recipient_alt
-                            .as_ref()
-                            .or(inbound.info.source.sender_alt.as_ref())
-                            .map(|j| j.to_non_ad().to_string())
-                            .filter(|s| s != &chat_jid)
-                    } else {
-                        inbound
-                            .info
-                            .source
-                            .sender_alt
-                            .as_ref()
-                            .or(inbound.info.source.recipient_alt.as_ref())
-                            .map(|j| j.to_non_ad().to_string())
-                            .filter(|s| s != &chat_jid)
-                    };
+                    let sender_alt_str = inbound
+                        .info
+                        .source
+                        .sender_alt
+                        .as_ref()
+                        .map(|j| j.to_non_ad().to_string());
+                    let recipient_alt_str = inbound
+                        .info
+                        .source
+                        .recipient_alt
+                        .as_ref()
+                        .map(|j| j.to_non_ad().to_string());
+                    let alt_jid = resolve_dm_alt_jid(
+                        &chat_jid,
+                        is_group,
+                        outgoing,
+                        sender_alt_str.as_deref(),
+                        recipient_alt_str.as_deref(),
+                    );
 
                     // Handle live poll vote updates before regular message body decoding
                     let base_msg = inbound.message.get_base_message();
@@ -4730,12 +4728,23 @@ impl EventHandler for BridgeEventHandler {
             }
             Event::ChatPresence(cp) => {
                 let chat_jid = cp.source.chat.to_non_ad().to_string();
-                let alt_jid = cp
+                let sender_alt_str = cp
                     .source
                     .sender_alt
                     .as_ref()
-                    .or(cp.source.recipient_alt.as_ref())
                     .map(|j| j.to_non_ad().to_string());
+                let recipient_alt_str = cp
+                    .source
+                    .recipient_alt
+                    .as_ref()
+                    .map(|j| j.to_non_ad().to_string());
+                let alt_jid = resolve_dm_alt_jid(
+                    &chat_jid,
+                    chat_jid.ends_with("@g.us"),
+                    cp.source.is_from_me,
+                    sender_alt_str.as_deref(),
+                    recipient_alt_str.as_deref(),
+                );
                 let typing = match cp.state {
                     ChatActivity::Typing => Some("typing…".to_owned()),
                     ChatActivity::RecordingAudio => Some("recording audio…".to_owned()),
@@ -4794,16 +4803,23 @@ impl EventHandler for BridgeEventHandler {
                         .as_ref()
                         .map(|j| j.to_non_ad().to_string())
                         .filter(|s| s != &actor_str);
-                    let alt_jid = if chat_str.ends_with("@g.us") {
-                        None
-                    } else {
-                        r.source
-                            .sender_alt
-                            .as_ref()
-                            .or(r.source.recipient_alt.as_ref())
-                            .map(|j| j.to_non_ad().to_string())
-                            .filter(|s| s != &chat_str)
-                    };
+                    let sender_alt_str = r
+                        .source
+                        .sender_alt
+                        .as_ref()
+                        .map(|j| j.to_non_ad().to_string());
+                    let recipient_alt_str = r
+                        .source
+                        .recipient_alt
+                        .as_ref()
+                        .map(|j| j.to_non_ad().to_string());
+                    let alt_jid = resolve_dm_alt_jid(
+                        &chat_str,
+                        chat_str.ends_with("@g.us"),
+                        r.source.is_from_me,
+                        sender_alt_str.as_deref(),
+                        recipient_alt_str.as_deref(),
+                    );
                     emit(
                         &self.evt_tx,
                         &self.waker,
@@ -5817,6 +5833,33 @@ pub fn self_test_live_qr() -> Result<String, String> {
     result
 }
 
+/// Resolves the alternate JID (`@lid` <-> `@s.whatsapp.net`) for a 1:1 DM event
+/// without ever cross-falling back between `sender_alt` and `recipient_alt`
+/// (which would attribute the user's own LID/PN to another contact).
+pub(crate) fn resolve_dm_alt_jid(
+    chat_jid: &str,
+    is_group: bool,
+    outgoing: bool,
+    sender_alt: Option<&str>,
+    recipient_alt: Option<&str>,
+) -> Option<String> {
+    if is_group || chat_jid.ends_with("@g.us") {
+        return None;
+    }
+    let chosen = if outgoing { recipient_alt } else { sender_alt }?.trim();
+    if chosen.is_empty() || chosen == chat_jid {
+        return None;
+    }
+    let chat_is_lid = chat_jid.ends_with("@lid");
+    let chat_is_pn = chat_jid.ends_with("@s.whatsapp.net");
+    let chosen_is_lid = chosen.ends_with("@lid");
+    let chosen_is_pn = chosen.ends_with("@s.whatsapp.net");
+    if !((chat_is_lid && chosen_is_pn) || (chat_is_pn && chosen_is_lid)) {
+        return None;
+    }
+    Some(chosen.to_owned())
+}
+
 #[cfg(test)]
 mod bg_sync_tests {
     use super::*;
@@ -5957,6 +6000,7 @@ mod bg_sync_tests {
             muted_until_secs: None,
             archived: false,
             favorite: false,
+            favorite_order: 0,
             notes: String::new(),
             folders: Vec::new(),
             pinned_message_id: None,
@@ -6077,5 +6121,73 @@ mod bg_sync_tests {
             "Bob",
         );
         assert_eq!(unknown_group, None);
+    }
+
+    #[test]
+    fn resolve_dm_alt_jid_never_crosses_sender_and_recipient_alt() {
+        // Outgoing DM must NEVER fall back to sender_alt (the sender's own LID).
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "905551112233@s.whatsapp.net",
+                false,
+                true,
+                Some("999000111@lid"),
+                None,
+            ),
+            None
+        );
+        // Incoming DM must NEVER fall back to recipient_alt (the recipient's own LID).
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "905551112233@s.whatsapp.net",
+                false,
+                false,
+                None,
+                Some("999000111@lid"),
+            ),
+            None
+        );
+        // Valid opposite-domain peer alt is preserved for outgoing (recipient_alt) and incoming (sender_alt).
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "905551112233@s.whatsapp.net",
+                false,
+                true,
+                Some("999000111@lid"),
+                Some("100000001@lid"),
+            ),
+            Some("100000001@lid".to_owned())
+        );
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "100000001@lid",
+                false,
+                false,
+                Some("905551112233@s.whatsapp.net"),
+                Some("905559998877@s.whatsapp.net"),
+            ),
+            Some("905551112233@s.whatsapp.net".to_owned())
+        );
+        // Same-domain alt (LID<->LID or PN<->PN) or group DM returns None.
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "100000001@lid",
+                false,
+                true,
+                None,
+                Some("999000111@lid"),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_dm_alt_jid(
+                "120363000000123456@g.us",
+                true,
+                false,
+                Some("905551112233@s.whatsapp.net"),
+                None,
+            ),
+            None
+        );
     }
 }

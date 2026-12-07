@@ -814,6 +814,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .count()
                 > 1;
 
+            let mut fav_entries: Vec<(usize, usize)> = Vec::new();
             let mut rows: Vec<(usize, usize, bool, i64)> = Vec::new();
             for (acc_idx, acc) in app.accounts.iter().enumerate() {
                 if !acc.enabled || acc.provider.is_web_app() {
@@ -828,6 +829,9 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     continue;
                 }
                 for (chat_idx, c) in acc.chats.iter().enumerate() {
+                    if !c.archived && c.favorite {
+                        fav_entries.push((acc_idx, chat_idx));
+                    }
                     let matches_filter = if let Some(ref f) = active_folder {
                         !c.archived && c.folders.iter().any(|cf| cf == f)
                     } else {
@@ -854,7 +858,16 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
 
-            rows.sort_by_key(|r| (std::cmp::Reverse(r.2), std::cmp::Reverse(r.3)));
+            fav_entries.sort_by_key(|&(acc_idx, chat_idx)| {
+                crate::app::favorite_sort_key(&app.accounts[acc_idx].chats[chat_idx])
+            });
+            if app.chat_filter == ChatFilter::Favorites && app.active_custom_folder.is_none() {
+                rows.sort_by_key(|&(acc_idx, chat_idx, _, _)| {
+                    crate::app::favorite_sort_key(&app.accounts[acc_idx].chats[chat_idx])
+                });
+            } else {
+                rows.sort_by_key(|r| (std::cmp::Reverse(r.2), std::cmp::Reverse(r.3)));
+            }
             let is_unified_mobile = app.mobile_inbox_account.is_none();
             let rows: Vec<crate::search::UnifiedChatRow> =
                 if is_unified_mobile && app.settings.merge_unified_contacts {
@@ -886,6 +899,8 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             let mut clicked: Option<(u64, u64)> = None;
             let mut toggle_pin: Option<(u64, u64)> = None;
+            let mut toggle_favorite: Option<(u64, u64)> = None;
+            let mut move_favorite: Option<(u64, u64, isize)> = None;
             let mut mute_action: Option<(u64, u64, bool, Option<i64>)> = None;
             let mut toggle_archive: Option<(u64, u64)> = None;
             let mut toggle_unread: Option<(u64, u64)> = None;
@@ -1053,6 +1068,268 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
 
             let mut missing_avatars: Vec<String> = Vec::new();
+            let fav_gold = Color32::from_rgb(0xf5, 0xb8, 0x3d);
+            let fav_len = fav_entries.len();
+
+            if !fav_entries.is_empty()
+                && query.is_empty()
+                && active_folder.is_none()
+                && !matches!(app.chat_filter, ChatFilter::Archived | ChatFilter::Favorites)
+            {
+                let allow_fav_gestures = !modal_blocking && !egui::Popup::is_any_open(ui.ctx());
+                let fav_lp_id = ui.scope_id().with("mob-fav-lp-state");
+                let fav_lp_consumed_id = ui.scope_id().with("mob-fav-lp-consumed");
+                let mut fav_lp_state: Option<(u64, std::time::Instant, egui::Pos2)> =
+                    ui.ctx().data(|d| d.get_temp(fav_lp_id)).flatten();
+                let mut fav_consumed: Option<u64> =
+                    ui.ctx().data(|d| d.get_temp(fav_lp_consumed_id)).flatten();
+                let mut fav_open_sheet: Option<(u64, u64)> = None;
+                let accounts = &app.accounts;
+                let avatar_textures = &app.avatar_textures;
+                let mobile_inbox_account = app.mobile_inbox_account;
+
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 4))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            let (sr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            paint_icon(ui.painter(), sr, Icon::Star, fav_gold);
+                            ui.label(
+                                RichText::new("Favorites")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette.secondary),
+                            );
+                            ui.label(
+                                RichText::new(fav_len.to_string())
+                                    .size(11.0)
+                                    .color(palette.dim),
+                            );
+                        });
+                        ScrollArea::horizontal()
+                            .id_salt("mobile-favorites-bar")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for &(acc_idx, chat_idx) in &fav_entries {
+                                        let acc = &accounts[acc_idx];
+                                        let c = &acc.chats[chat_idx];
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(66.0, 78.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(12),
+                                                palette.surface_hover,
+                                            );
+                                        }
+
+                                        let av_c = pos2(rect.center().x, rect.top() + 28.0);
+                                        let av_r = 24.0_f32;
+                                        let av_tex = c.avatar_path.as_deref().and_then(|p| {
+                                            match avatar_textures.get(p) {
+                                                Some(Some(tex)) => Some(tex),
+                                                Some(None) => None,
+                                                None => {
+                                                    missing_avatars.push(p.to_owned());
+                                                    None
+                                                }
+                                            }
+                                        });
+                                        if let Some(tex) = av_tex {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                egui::Rect::from_center_size(
+                                                    av_c,
+                                                    vec2(av_r * 2.0, av_r * 2.0),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    pos2(0.0, 0.0),
+                                                    pos2(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            paint_avatar(
+                                                ui.painter(),
+                                                av_c,
+                                                av_r,
+                                                c.avatar_seed,
+                                                &c.initials,
+                                                false,
+                                            );
+                                        }
+                                        if c.unread_count > 0 && !c.muted {
+                                            ui.painter().circle_stroke(
+                                                av_c,
+                                                av_r + 2.0,
+                                                Stroke::new(2.0, palette.accent),
+                                            );
+                                        }
+                                        if multi_wa || mobile_inbox_account.is_none() {
+                                            let badge_c =
+                                                pos2(av_c.x + av_r * 0.72, av_c.y + av_r * 0.72);
+                                            ui.painter().circle_filled(badge_c, 6.5, palette.window);
+                                            ui.painter().circle_filled(badge_c, 4.6, acc.color());
+                                        }
+                                        if c.unread_count > 0 {
+                                            let cnt_txt = if c.unread_count > 99 {
+                                                "99+".to_owned()
+                                            } else {
+                                                c.unread_count.to_string()
+                                            };
+                                            let bg = if c.muted {
+                                                palette.surface_hover
+                                            } else {
+                                                palette.accent
+                                            };
+                                            let fg = if c.muted {
+                                                palette.secondary
+                                            } else {
+                                                palette.on_accent
+                                            };
+                                            let bw = (cnt_txt.len() as f32 * 6.8 + 9.0).max(18.0);
+                                            let br = egui::Rect::from_center_size(
+                                                pos2(av_c.x + av_r * 0.68, av_c.y - av_r * 0.68),
+                                                vec2(bw, 17.0),
+                                            );
+                                            ui.painter().rect_filled(br, CornerRadius::same(9), bg);
+                                            ui.painter().text(
+                                                br.center(),
+                                                Align2::CENTER_CENTER,
+                                                cnt_txt,
+                                                FontId::proportional(10.0),
+                                                fg,
+                                            );
+                                        }
+
+                                        let name_max_w = 62.0_f32;
+                                        let blur_tile = privacy_blur && !resp.hovered();
+                                        if blur_tile {
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_center_size(
+                                                    pos2(rect.center().x, rect.top() + 63.0),
+                                                    vec2(44.0, 10.0),
+                                                ),
+                                                CornerRadius::same(4),
+                                                palette.surface_active,
+                                            );
+                                        } else {
+                                            let name_font = FontId::proportional(11.5);
+                                            let raw_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    c.display_name().to_owned(),
+                                                    name_font.clone(),
+                                                    Color32::WHITE,
+                                                )
+                                                .size()
+                                                .x
+                                                .min(name_max_w);
+                                            let text_x = (rect.center().x - raw_w * 0.5)
+                                                .max(rect.left() + 2.0);
+                                            crate::emoji::paint_singleline_with_emoji(
+                                                ui.painter(),
+                                                ui.ctx(),
+                                                pos2(text_x, rect.top() + 56.0),
+                                                name_max_w,
+                                                c.display_name(),
+                                                name_font,
+                                                if c.unread_count > 0 {
+                                                    palette.text
+                                                } else {
+                                                    palette.secondary
+                                                },
+                                            );
+                                        }
+
+                                        if allow_fav_gestures {
+                                            if resp.is_pointer_button_down_on() {
+                                                if fav_consumed != Some(c.id) {
+                                                    if let Some(ptr) = ui.ctx().pointer_latest_pos()
+                                                    {
+                                                        match fav_lp_state {
+                                                            Some((lid, start_t, start_pos))
+                                                                if lid == c.id =>
+                                                            {
+                                                                if ptr.distance(start_pos) > 10.0 {
+                                                                    fav_lp_state = None;
+                                                                } else if start_t
+                                                                    .elapsed()
+                                                                    .as_secs_f32()
+                                                                    >= 0.36
+                                                                {
+                                                                    fav_open_sheet =
+                                                                        Some((acc.id, c.id));
+                                                                    fav_consumed = Some(c.id);
+                                                                    fav_lp_state = None;
+                                                                } else {
+                                                                    ui.ctx().request_repaint_after(
+                                                                        std::time::Duration::from_millis(80),
+                                                                    );
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                fav_lp_state = Some((
+                                                                    c.id,
+                                                                    std::time::Instant::now(),
+                                                                    ptr,
+                                                                ));
+                                                                ui.ctx().request_repaint_after(
+                                                                    std::time::Duration::from_millis(80),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                if fav_lp_state
+                                                    .is_some_and(|(lid, _, _)| lid == c.id)
+                                                {
+                                                    fav_lp_state = None;
+                                                }
+                                                if resp.secondary_clicked() {
+                                                    fav_open_sheet = Some((acc.id, c.id));
+                                                } else if resp.clicked() && fav_consumed != Some(c.id)
+                                                {
+                                                    clicked = Some((acc.id, c.id));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+
+                if ui.ctx().input(|i| !i.focused || !i.pointer.primary_down()) {
+                    fav_lp_state = None;
+                    fav_consumed = None;
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(fav_lp_id, fav_lp_state);
+                    d.insert_temp(fav_lp_consumed_id, fav_consumed);
+                });
+                if let Some(target) = fav_open_sheet {
+                    app.mobile_chat_sheet = Some(target);
+                }
+
+                let sep_y = ui.cursor().top();
+                let (rx0, rx1) = (ui.max_rect().left() + 14.0, ui.max_rect().right() - 14.0);
+                if rx1 > rx0 {
+                    ui.painter().line_segment(
+                        [pos2(rx0, sep_y), pos2(rx1, sep_y)],
+                        Stroke::new(1.0, palette.outline),
+                    );
+                }
+                ui.add_space(4.0);
+            }
+
             if rows.is_empty()
                 && mobile_msg_hits.is_empty()
                 && query.is_empty()
@@ -1138,15 +1415,29 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("No matching chats")
-                            .size(14.5)
-                            .strong()
-                            .color(palette.secondary),
+                        RichText::new(if app.chat_filter == ChatFilter::Favorites
+                            && app.active_custom_folder.is_none()
+                            && query.is_empty()
+                        {
+                            "No favorite chats yet"
+                        } else {
+                            "No matching chats"
+                        })
+                        .size(14.5)
+                        .strong()
+                        .color(palette.secondary),
                     );
                     ui.label(
-                        RichText::new("Try another search or filter chip")
-                            .size(12.0)
-                            .color(palette.dim),
+                        RichText::new(if app.chat_filter == ChatFilter::Favorites
+                            && app.active_custom_folder.is_none()
+                            && query.is_empty()
+                        {
+                            "Long-press any chat to add it to Favorites."
+                        } else {
+                            "Try another search or filter chip"
+                        })
+                        .size(12.0)
+                        .color(palette.dim),
                     );
                 });
             } else {
@@ -1314,6 +1605,14 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
                                     paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
                                     badge_left = pr.left() - 6.0;
+                                }
+                                if c.favorite {
+                                    let fr = egui::Rect::from_center_size(
+                                        pos2(badge_left - 7.0, rect.top() + 49.0),
+                                        vec2(13.0, 13.0),
+                                    );
+                                    paint_icon(ui.painter(), fr, Icon::Star, fav_gold);
+                                    badge_left = fr.left() - 6.0;
                                 }
                                 if c.muted {
                                     let mr = egui::Rect::from_center_size(
@@ -1684,6 +1983,9 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             // Material 3 Long-Press Chat Action Bottom Sheet
             if let Some((sheet_aid, sheet_cid)) = app.mobile_chat_sheet {
+                let fav_sheet_pos = fav_entries.iter().position(|&(ai, ci)| {
+                    app.accounts[ai].id == sheet_aid && app.accounts[ai].chats[ci].id == sheet_cid
+                });
                 let snap = app
                     .accounts
                     .iter()
@@ -1693,6 +1995,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         (
                             c.display_name().to_owned(),
                             c.pinned,
+                            c.favorite,
                             c.muted,
                             c.muted_until_secs,
                             c.archived,
@@ -1704,6 +2007,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 if let Some((
                     cname,
                     is_pinned,
+                    is_favorite,
                     is_muted,
                     muted_until,
                     is_archived,
@@ -1849,6 +2153,63 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     ) {
                                         toggle_pin = Some((sheet_aid, sheet_cid));
                                         close_sheet = true;
+                                    }
+                                    ui.add_space(5.0);
+                                    if sheet_btn(
+                                        ui,
+                                        if is_favorite {
+                                            "Remove from favorites"
+                                        } else {
+                                            "Add to favorites"
+                                        },
+                                        if is_favorite { fav_gold } else { palette.text },
+                                    ) {
+                                        toggle_favorite = Some((sheet_aid, sheet_cid));
+                                        close_sheet = true;
+                                    }
+                                    if is_favorite && fav_len > 1 {
+                                        ui.add_space(5.0);
+                                        ui.horizontal(|ui| {
+                                            let can_left = fav_sheet_pos.is_some_and(|p| p > 0);
+                                            let can_right =
+                                                fav_sheet_pos.is_some_and(|p| p + 1 < fav_len);
+                                            let half_w =
+                                                ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                                            if ui
+                                                .add_enabled(
+                                                    can_left,
+                                                    egui::Button::new(
+                                                        RichText::new("Move left")
+                                                            .size(14.0)
+                                                            .color(palette.text),
+                                                    )
+                                                    .fill(palette.surface)
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .min_size(vec2(half_w, 38.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_favorite = Some((sheet_aid, sheet_cid, -1));
+                                                close_sheet = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_right,
+                                                    egui::Button::new(
+                                                        RichText::new("Move right")
+                                                            .size(14.0)
+                                                            .color(palette.text),
+                                                    )
+                                                    .fill(palette.surface)
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .min_size(vec2(half_w, 38.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_favorite = Some((sheet_aid, sheet_cid, 1));
+                                                close_sheet = true;
+                                            }
+                                        });
                                     }
                                     ui.add_space(5.0);
                                     if is_muted {
@@ -2044,6 +2405,12 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     c.pinned = !c.pinned;
                     app.dirty = true;
                 }
+            }
+            if let Some((aid, cid)) = toggle_favorite {
+                app.toggle_chat_favorite(aid, cid);
+            }
+            if let Some((aid, cid, delta)) = move_favorite {
+                app.move_favorite_chat(aid, cid, delta, app.mobile_inbox_account);
             }
             if let Some((aid, cid, should_mute, dur)) = mute_action {
                 if should_mute {

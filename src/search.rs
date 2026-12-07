@@ -866,6 +866,7 @@ mod tests {
             muted_until_secs: None,
             archived: false,
             favorite: false,
+            favorite_order: 0,
             notes: String::new(),
             folders: Vec::new(),
             pinned_message_id: None,
