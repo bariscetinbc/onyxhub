@@ -1369,18 +1369,21 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 ui.add_space(4.0);
             }
 
-            // Show a crisp full-color preview bar whenever the draft contains emojis so the
-            // user sees their actual emojis live while typing or picking them.
-            let draft_has_emoji = app
-                .active_account()
-                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
-                .and_then(|c| {
-                    if crate::emoji::contains_emoji(&c.draft) {
-                        Some(c.draft.clone())
-                    } else {
-                        None
-                    }
-                });
+            // Show a crisp full-color preview bar whenever the draft contains emojis on desktop so the
+            // user sees their actual emojis live (Android EditText already renders system color emoji).
+            let draft_has_emoji = if cfg!(target_os = "android") {
+                None
+            } else {
+                app.active_account()
+                    .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                    .and_then(|c| {
+                        if crate::emoji::contains_emoji(&c.draft) {
+                            Some(c.draft.clone())
+                        } else {
+                            None
+                        }
+                    })
+            };
             if let Some(draft_preview) = draft_has_emoji {
                 Frame::new()
                     .fill(palette.surface)
@@ -3988,6 +3991,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             if let Some(rep) = action_reply {
                 app.replying_to = Some(rep);
+                app.native_composer_focus_gen = app.native_composer_focus_gen.wrapping_add(1);
             }
             if let Some((mid, emoji)) = action_react {
                 app.record_recent_emoji(&emoji);
@@ -4014,6 +4018,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             if let Some((mid, body)) = action_edit {
                 app.editing_message_id = Some(mid);
                 app.replying_to = None;
+                app.native_composer_focus_gen = app.native_composer_focus_gen.wrapping_add(1);
                 let synced = app
                     .active_account_mut()
                     .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
@@ -8129,6 +8134,48 @@ fn parse_custom_hhmm_secs(raw: &str) -> Option<i64> {
     Some(candidate.timestamp())
 }
 
+fn char_idx_to_utf16(text: &str, char_idx: usize) -> usize {
+    text.chars().take(char_idx).map(|c| c.len_utf16()).sum()
+}
+
+fn byte_idx_from_char_idx(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '’')
+}
+
+fn select_word_char_range(text: &str, cursor_char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = cursor_char_idx.min(chars.len());
+    let probe = if idx < chars.len() && is_word_char(chars[idx]) {
+        Some(idx)
+    } else if idx > 0 && is_word_char(chars[idx - 1]) {
+        Some(idx - 1)
+    } else {
+        None
+    };
+    let Some(anchor) = probe else {
+        return (idx, idx);
+    };
+    let mut start = anchor;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = anchor + 1;
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
 fn render_composer_text_edit(
     ui: &mut Ui,
     app: &mut ObsidianApp,
@@ -8142,6 +8189,94 @@ fn render_composer_text_edit(
     let editing_none = app.editing_message_id.is_none();
     let mut send_now = false;
     let mut edit_last_sent_req = false;
+    let mut long_press = app.composer_long_press;
+    let mut action_bar_open = app.composer_action_bar_open;
+    let mut toast_copied = false;
+
+    if cfg!(target_os = "android") {
+        let composer_hint = if app.pending_attachment.is_some() {
+            "Add a caption…"
+        } else {
+            "Message"
+        };
+        let font_sz = 15.5_f32;
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let draft_snapshot = app
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .map(|c| c.draft.clone())
+            .unwrap_or_default();
+        let height_dp = if draft_snapshot.is_empty() || app.native_composer_height_px <= 0 {
+            38.0
+        } else {
+            (app.native_composer_height_px as f32 / ppp).clamp(38.0, 112.0)
+        };
+        let (rect, resp) = ui.allocate_exact_size(vec2(input_w, height_dp), Sense::click());
+        if crate::android_bridge::take_native_composer_send() == Some(chat_id) {
+            send_now = true;
+        }
+        if resp.clicked() {
+            app.native_composer_focus_gen = app.native_composer_focus_gen.wrapping_add(1);
+        }
+        let modal_or_overlay_open = ui.ctx().egui_wants_keyboard_input()
+            || app.locked
+            || app.contact_info_open
+            || app.quick_switcher_open
+            || app.starred_view_open
+            || app.unified_inbox_open
+            || app.attachment_preview_open
+            || app.shortcuts_open
+            || app.downloads_open
+            || app.phone_dialog.open
+            || app.account_form.open
+            || app.link_modal_account_id.is_some()
+            || app.message_info_target.is_some()
+            || app.forward_target.is_some()
+            || app.lightbox_image.is_some()
+            || app.floating_monitor_open
+            || app.poll_modal_open
+            || app.location_modal_open
+            || app.new_group_modal_open
+            || app.status_modal_open
+            || app.scheduled_modal_open
+            || app.pending_encrypted_backup_path.is_some()
+            || app.pending_incoming_share.is_some()
+            || app.mobile_msg_sheet.is_some()
+            || app.mobile_chat_sheet.is_some()
+            || egui::Popup::is_any_open(ui.ctx());
+        if modal_or_overlay_open {
+            let display_txt = if draft_snapshot.is_empty() {
+                composer_hint
+            } else {
+                draft_snapshot.as_str()
+            };
+            let display_col = if draft_snapshot.is_empty() {
+                palette.dim
+            } else {
+                palette.text
+            };
+            let galley = ui.painter().layout(
+                display_txt.to_owned(),
+                FontId::proportional(font_sz),
+                display_col,
+                (rect.width() - 8.0).max(40.0),
+            );
+            let ty = rect.center().y - galley.size().y * 0.5;
+            ui.painter()
+                .galley(pos2(rect.left() + 4.0, ty), galley, display_col);
+        }
+        app.desired_native_composer = Some(crate::app::DesiredNativeComposer {
+            chat_id,
+            rect,
+            hint: composer_hint.to_owned(),
+            font_size_dp: font_sz,
+            text_argb: crate::android_bridge::color32_to_argb(palette.text),
+            hint_argb: crate::android_bridge::color32_to_argb(palette.dim),
+            accent_argb: crate::android_bridge::color32_to_argb(palette.accent),
+            enter_to_send,
+        });
+        return (send_now, false);
+    }
 
     if let Some(c) = app
         .active_account_mut()
@@ -8159,38 +8294,216 @@ fn render_composer_text_edit(
         } else {
             "Type a message (or / for snippets)"
         };
-        let resp = ui.add(
-            TextEdit::multiline(&mut c.draft)
-                .frame(Frame::NONE)
-                .font(FontId::proportional(font_sz))
-                .desired_rows(1)
-                .desired_width(input_w)
-                .return_key(Some(egui::KeyboardShortcut::new(
-                    if enter_to_send {
-                        egui::Modifiers::SHIFT
-                    } else {
-                        egui::Modifiers::NONE
-                    },
-                    egui::Key::Enter,
-                )))
-                .hint_text(RichText::new(hint).size(font_sz).color(palette.dim)),
-        );
-        let cursor_utf16 = egui::TextEdit::load_state(ui.ctx(), resp.id)
-            .and_then(|s| s.cursor.char_range())
-            .map(|cr| {
-                c.draft
-                    .chars()
-                    .take(cr.primary.index.into())
-                    .map(|ch| ch.len_utf16())
-                    .sum()
-            })
-            .unwrap_or_else(|| c.draft.encode_utf16().count());
-        if resp.gained_focus() {
-            crate::android_bridge::sync_ime_text(&c.draft, cursor_utf16);
-        } else if resp.clicked() && resp.has_focus() {
-            crate::android_bridge::sync_ime_text(&c.draft, cursor_utf16);
-            crate::android_bridge::ensure_keyboard_visible();
+        let output = TextEdit::multiline(&mut c.draft)
+            .frame(Frame::NONE)
+            .font(FontId::proportional(font_sz))
+            .desired_rows(1)
+            .desired_width(input_w)
+            .return_key(Some(egui::KeyboardShortcut::new(
+                if enter_to_send {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+                egui::Key::Enter,
+            )))
+            .hint_text(RichText::new(hint).size(font_sz).color(palette.dim))
+            .show(ui);
+        let resp = output.response;
+        let cur_range = output
+            .cursor_range
+            .or_else(|| output.state.cursor.char_range());
+        let (mut sel_start_c, mut sel_end_c): (usize, usize) = cur_range
+            .map(|cr| (cr.secondary.index.into(), cr.primary.index.into()))
+            .unwrap_or_else(|| {
+                let end = c.draft.chars().count();
+                (end, end)
+            });
+
+        if is_mobile {
+            let (any_pressed, primary_down, press_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                )
+            });
+            if any_pressed {
+                if let Some(pos) = press_pos {
+                    if resp.rect.contains(pos) {
+                        long_press = Some((std::time::Instant::now(), pos));
+                    }
+                }
+            }
+            if let Some((started, orig_pos)) = long_press {
+                if primary_down {
+                    if let Some(pos) = press_pos {
+                        if (pos - orig_pos).length() > 12.0 {
+                            long_press = None;
+                        } else if started.elapsed() >= std::time::Duration::from_millis(420) {
+                            let cc = output.galley.cursor_from_pos(pos - output.galley_pos);
+                            let (ws, we) = select_word_char_range(&c.draft, cc.index.into());
+                            let mut st = output.state.clone();
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(ws),
+                                egui::text::CCursor::new(we),
+                            )));
+                            st.store(ui.ctx(), resp.id);
+                            ui.ctx().memory_mut(|m| m.request_focus(resp.id));
+                            sel_start_c = ws;
+                            sel_end_c = we;
+                            action_bar_open = true;
+                            long_press = None;
+                            crate::android_bridge::sync_ime_selection(
+                                &c.draft,
+                                char_idx_to_utf16(&c.draft, ws),
+                                char_idx_to_utf16(&c.draft, we),
+                            );
+                        } else {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(60));
+                        }
+                    }
+                } else {
+                    long_press = None;
+                }
+            }
+            if resp.double_clicked() && resp.has_focus() {
+                action_bar_open = true;
+            }
+            if resp.changed() {
+                action_bar_open = false;
+            }
         }
+
+        let sel_u16_a = char_idx_to_utf16(&c.draft, sel_start_c);
+        let sel_u16_b = char_idx_to_utf16(&c.draft, sel_end_c);
+        if resp.gained_focus() {
+            crate::android_bridge::sync_ime_selection(&c.draft, sel_u16_a, sel_u16_b);
+        } else if resp.has_focus()
+            && (resp.clicked()
+                || resp.double_clicked()
+                || resp.triple_clicked()
+                || resp.drag_stopped())
+        {
+            crate::android_bridge::sync_ime_selection(&c.draft, sel_u16_a, sel_u16_b);
+            if resp.clicked() {
+                crate::android_bridge::ensure_keyboard_visible();
+            }
+        }
+
+        let sel_min_c = sel_start_c.min(sel_end_c);
+        let sel_max_c = sel_start_c.max(sel_end_c);
+        let has_selection = sel_max_c > sel_min_c;
+        if is_mobile && resp.has_focus() && (has_selection || action_bar_open) {
+            let screen = ui.ctx().content_rect();
+            let bar_x = (resp.rect.center().x - 140.0)
+                .clamp(screen.left() + 8.0, (screen.right() - 288.0).max(8.0));
+            let bar_y = (resp.rect.top() - 44.0).max(screen.top() + 8.0);
+            let total_chars = c.draft.chars().count();
+            let mut next_bar_sel: Option<egui::text::CCursorRange> = None;
+            let mut bar_acted = false;
+            egui::Area::new(egui::Id::unique(("composer_sel_bar", chat_id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(bar_x, bar_y))
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(palette.surface)
+                        .stroke(Stroke::new(1.0, palette.outline))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let bar_btn = |ui: &mut Ui, label: &str| {
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(12.5).color(palette.text),
+                                        )
+                                        .fill(palette.panel)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                };
+                                if has_selection && bar_btn(ui, "Cut") {
+                                    let ba = byte_idx_from_char_idx(&c.draft, sel_min_c);
+                                    let bb = byte_idx_from_char_idx(&c.draft, sel_max_c);
+                                    let cut_txt = c.draft[ba..bb].to_owned();
+                                    crate::android_bridge::copy_to_clipboard(&cut_txt);
+                                    ui.ctx().copy_text(cut_txt);
+                                    c.draft.replace_range(ba..bb, "");
+                                    next_bar_sel = Some(egui::text::CCursorRange::one(
+                                        egui::text::CCursor::new(sel_min_c),
+                                    ));
+                                    bar_acted = true;
+                                    let u16p = char_idx_to_utf16(&c.draft, sel_min_c);
+                                    crate::android_bridge::sync_ime_selection(&c.draft, u16p, u16p);
+                                    action_bar_open = false;
+                                }
+                                if has_selection && bar_btn(ui, "Copy") {
+                                    let ba = byte_idx_from_char_idx(&c.draft, sel_min_c);
+                                    let bb = byte_idx_from_char_idx(&c.draft, sel_max_c);
+                                    let copy_txt = c.draft[ba..bb].to_owned();
+                                    crate::android_bridge::copy_to_clipboard(&copy_txt);
+                                    ui.ctx().copy_text(copy_txt);
+                                    bar_acted = true;
+                                    toast_copied = true;
+                                    action_bar_open = false;
+                                }
+                                if bar_btn(ui, "Paste") {
+                                    if let Some(pasted) = crate::desktop_services::read_clipboard_text() {
+                                        let ba = byte_idx_from_char_idx(&c.draft, sel_min_c);
+                                        let bb = byte_idx_from_char_idx(&c.draft, sel_max_c);
+                                        c.draft.replace_range(ba..bb, &pasted);
+                                        let new_c = sel_min_c + pasted.chars().count();
+                                        next_bar_sel = Some(egui::text::CCursorRange::one(
+                                            egui::text::CCursor::new(new_c),
+                                        ));
+                                        bar_acted = true;
+                                        let u16p = char_idx_to_utf16(&c.draft, new_c);
+                                        crate::android_bridge::sync_ime_selection(&c.draft, u16p, u16p);
+                                    }
+                                    action_bar_open = false;
+                                }
+                                if total_chars > 0
+                                    && !(sel_min_c == 0 && sel_max_c == total_chars)
+                                    && bar_btn(ui, "Select All")
+                                {
+                                    next_bar_sel = Some(egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(total_chars),
+                                    ));
+                                    bar_acted = true;
+                                    crate::android_bridge::sync_ime_selection(
+                                        &c.draft,
+                                        0,
+                                        c.draft.encode_utf16().count(),
+                                    );
+                                    action_bar_open = true;
+                                }
+                                if bar_btn(ui, "×") {
+                                    next_bar_sel = Some(egui::text::CCursorRange::one(
+                                        egui::text::CCursor::new(sel_end_c),
+                                    ));
+                                    bar_acted = true;
+                                    let u16p = char_idx_to_utf16(&c.draft, sel_end_c);
+                                    crate::android_bridge::sync_ime_selection(&c.draft, u16p, u16p);
+                                    action_bar_open = false;
+                                }
+                            });
+                        });
+                });
+            if let Some(sel) = next_bar_sel {
+                let mut st = output.state;
+                st.cursor.set_char_range(Some(sel));
+                st.store(ui.ctx(), resp.id);
+            }
+            if bar_acted {
+                ui.ctx().memory_mut(|m| m.request_focus(resp.id));
+            }
+        }
+
         if resp.has_focus() && was_empty_before && editing_none && up_pressed {
             edit_last_sent_req = true;
         }
@@ -8233,8 +8546,14 @@ fn render_composer_text_edit(
             if c.draft.trim().is_empty() {
                 crate::android_bridge::sync_ime_text(&c.draft, c.draft.encode_utf16().count());
             }
+            action_bar_open = false;
             send_now = true;
         }
+    }
+    app.composer_long_press = long_press;
+    app.composer_action_bar_open = action_bar_open;
+    if toast_copied {
+        app.push_toast("Copied", "Selected text copied to clipboard.", "Chat");
     }
     (send_now, edit_last_sent_req)
 }
@@ -8414,5 +8733,16 @@ mod bubble_layout_tests {
             "group single-line bubble height {} exceeded 58dp",
             heights[2]
         );
+    }
+
+    #[test]
+    fn select_word_char_range_handles_english_turkish_and_punctuation() {
+        let s = "Merhaba, dünya'ya!";
+        assert_eq!(select_word_char_range(s, 3), (0, 7));
+        assert_eq!(select_word_char_range(s, 12), (9, 17));
+        assert_eq!(select_word_char_range("hi  there", 3), (3, 3));
+        assert_eq!(select_word_char_range("hi there", 2), (0, 2));
+        let emoji_str = "👋 merhaba";
+        assert_eq!(char_idx_to_utf16(emoji_str, 2), 3);
     }
 }

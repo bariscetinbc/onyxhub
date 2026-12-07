@@ -2,6 +2,15 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.0.2
+
+### Native Android Keyboard, Text Selection & Stability Fixes
+- **Genuine Native Android Chat Composer**: Replaced the custom Android chat composer surface with a native Android `EditText` floating cleanly inside the message pill (`OnyxNativeComposer`), delivering native teardrop selection handles, long-press word selection, floating Cut/Copy/Paste/Select All actions, autocorrect, swipe typing, and crisp system color emojis.
+- **Secondary Field IME & Clipboard Improvements**: Upgraded `OnyxImeView` and the desktop/Android clipboard bridge so search and modal fields keep selection state synced without resetting the keyboard, and support Shift/Ctrl navigation, Select All, Cut, Copy, and Paste reliably.
+- **Pre-Release Audit Fixes**: Fixed dialog window bounds and dismiss/resync lifecycle when switching away from a chat or opening sheets, kept non-stale draft syncs intact across chat switches, refreshed auto-lock activity timers while typing, and prevented the Android WebView composer check from seeing a stale state.
+
+---
+
 ## v3.0.1
 
 ### Microsoft Teams Android Login & Recovery Fix

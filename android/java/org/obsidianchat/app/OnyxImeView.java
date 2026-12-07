@@ -1,5 +1,7 @@
 package org.obsidianchat.app;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Build;
 import android.text.Editable;
@@ -23,6 +25,17 @@ public final class OnyxImeView extends View {
     public static final int KIND_COMMIT = 2;
     public static final int KIND_DELETE_SURROUNDING = 3;
     public static final int KIND_KEY = 4;
+    public static final int KIND_SELECTION = 5;
+    public static final int KIND_ACTION = 6;
+
+    public static final int ACTION_SELECT_ALL = 1;
+    public static final int ACTION_COPY = 2;
+    public static final int ACTION_CUT = 3;
+    public static final int ACTION_PASTE = 4;
+
+    public static final int MOD_SHIFT = 1;
+    public static final int MOD_CTRL = 2;
+    public static final int MOD_ALT = 4;
 
     public static final int KEY_BACKSPACE = 1;
     public static final int KEY_DELETE = 2;
@@ -147,19 +160,70 @@ public final class OnyxImeView extends View {
         Selection.setSelection(editable, 0);
     }
 
+    public static void writeClipboardText(Context ctx, String text) {
+        if (ctx == null) {
+            return;
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("OnyxHub", text != null ? text : ""));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static String readClipboardText(Context ctx) {
+        if (ctx == null) {
+            return "";
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                return "";
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) {
+                return "";
+            }
+            CharSequence cs = clip.getItemAt(0).coerceToText(ctx);
+            return cs != null ? cs.toString() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     public void setTextFromApp(String text, int cursorUtf16) {
+        setTextFromApp(text, cursorUtf16, cursorUtf16);
+    }
+
+    public void setTextFromApp(String text, int selStartUtf16, int selEndUtf16) {
         String safeText = text != null ? text : "";
-        int pos = Math.max(0, Math.min(cursorUtf16, safeText.length()));
-        if (safeText.equals(editable.toString())
-            && Selection.getSelectionStart(editable) == pos
-            && Selection.getSelectionEnd(editable) == pos
-            && BaseInputConnection.getComposingSpanStart(editable) == -1) {
+        int len = safeText.length();
+        int a = Math.max(0, Math.min(selStartUtf16, len));
+        int b = Math.max(0, Math.min(selEndUtf16, len));
+        if (safeText.equals(editable.toString())) {
+            int curA = Math.max(0, Selection.getSelectionStart(editable));
+            int curB = Math.max(0, Selection.getSelectionEnd(editable));
+            if (curA == a && curB == b) {
+                return;
+            }
+            Selection.setSelection(editable, a, b);
+            if (hasFocus()) {
+                InputMethodManager manager = imm();
+                if (manager != null) {
+                    int compStart = BaseInputConnection.getComposingSpanStart(editable);
+                    int compEnd = BaseInputConnection.getComposingSpanEnd(editable);
+                    manager.updateSelection(this, a, b, compStart, compEnd);
+                }
+            }
             return;
         }
         BaseInputConnection.removeComposingSpans(editable);
         editable.replace(0, editable.length(), safeText);
-        pos = Math.max(0, Math.min(cursorUtf16, editable.length()));
-        Selection.setSelection(editable, pos);
+        a = Math.max(0, Math.min(selStartUtf16, editable.length()));
+        b = Math.max(0, Math.min(selEndUtf16, editable.length()));
+        Selection.setSelection(editable, a, b);
         if (activeConnection != null) {
             activeConnection.clearComposingTrackerOnly();
         }
@@ -167,7 +231,7 @@ public final class OnyxImeView extends View {
             InputMethodManager manager = imm();
             if (manager != null) {
                 manager.restartInput(this);
-                manager.updateSelection(this, pos, pos, -1, -1);
+                manager.updateSelection(this, a, b, -1, -1);
             }
         }
     }
@@ -303,6 +367,9 @@ public final class OnyxImeView extends View {
             int a = Math.max(0, Math.min(start, ed.length()));
             int b = Math.max(0, Math.min(end, ed.length()));
             boolean ok = super.setSelection(a, b);
+            int sCp = Character.codePointCount(ed, 0, a);
+            int eCp = Character.codePointCount(ed, 0, b);
+            dispatch(KIND_SELECTION, sCp, eCp, "");
             notifySelectionChanged();
             return ok;
         }
@@ -336,12 +403,70 @@ public final class OnyxImeView extends View {
                             dispatch(KIND_DELETE_SURROUNDING, beforeChars, afterChars, "");
                         }
                         dispatch(KIND_PREEDIT, 0, 0, lastComposing);
+                    } else {
+                        int aCp = Character.codePointCount(ed, 0, a);
+                        int bCp = Character.codePointCount(ed, 0, b);
+                        lastComposing = compSlice;
+                        dispatch(KIND_SELECTION, aCp, bCp, "");
+                        dispatch(KIND_PREEDIT, 0, 0, lastComposing);
                     }
                 }
             }
             boolean ok = super.setComposingRegion(a, b);
             notifySelectionChanged();
             return ok;
+        }
+
+        @Override
+        public boolean performContextMenuAction(int id) {
+            Editable ed = getEditable();
+            if (id == android.R.id.selectAll) {
+                flushComposingAsCommit();
+                BaseInputConnection.removeComposingSpans(ed);
+                Selection.setSelection(ed, 0, ed.length());
+                dispatch(KIND_ACTION, ACTION_SELECT_ALL, 0, "");
+                notifySelectionChanged();
+                return true;
+            }
+            if (id == android.R.id.copy) {
+                int s = Math.max(0, Selection.getSelectionStart(ed));
+                int e = Math.max(0, Selection.getSelectionEnd(ed));
+                int a = Math.min(s, e);
+                int b = Math.max(s, e);
+                if (b > a) {
+                    writeClipboardText(owner.getContext(), ed.subSequence(a, b).toString());
+                    dispatch(KIND_ACTION, ACTION_COPY, 0, "");
+                }
+                return true;
+            }
+            if (id == android.R.id.cut) {
+                int s = Math.max(0, Selection.getSelectionStart(ed));
+                int e = Math.max(0, Selection.getSelectionEnd(ed));
+                int a = Math.min(s, e);
+                int b = Math.max(s, e);
+                if (b > a) {
+                    writeClipboardText(owner.getContext(), ed.subSequence(a, b).toString());
+                    lastComposing = "";
+                    BaseInputConnection.removeComposingSpans(ed);
+                    ed.delete(a, b);
+                    Selection.setSelection(ed, a);
+                    dispatch(KIND_ACTION, ACTION_CUT, 0, "");
+                    notifySelectionChanged();
+                }
+                return true;
+            }
+            if (id == android.R.id.paste
+                || (Build.VERSION.SDK_INT >= 23 && id == android.R.id.pasteAsPlainText)) {
+                String pasted = readClipboardText(owner.getContext());
+                if (!pasted.isEmpty()) {
+                    lastComposing = "";
+                    replaceEditableSelection(pasted);
+                    dispatch(KIND_ACTION, ACTION_PASTE, 0, pasted);
+                    notifySelectionChanged();
+                }
+                return true;
+            }
+            return super.performContextMenuAction(id);
         }
 
         private void emitCommitSplittingNewlines(String raw) {
@@ -614,6 +739,31 @@ public final class OnyxImeView extends View {
                 return false;
             }
 
+            boolean shift = event.isShiftPressed();
+            boolean ctrl = event.isCtrlPressed();
+            boolean alt = event.isAltPressed();
+            int mods = (shift ? MOD_SHIFT : 0) | (ctrl ? MOD_CTRL : 0) | (alt ? MOD_ALT : 0);
+
+            if (ctrl && !alt) {
+                int ctxAction = 0;
+                if (keyCode == KeyEvent.KEYCODE_A) {
+                    ctxAction = android.R.id.selectAll;
+                } else if (keyCode == KeyEvent.KEYCODE_C) {
+                    ctxAction = android.R.id.copy;
+                } else if (keyCode == KeyEvent.KEYCODE_X) {
+                    ctxAction = android.R.id.cut;
+                } else if (keyCode == KeyEvent.KEYCODE_V) {
+                    ctxAction = android.R.id.paste;
+                }
+                if (ctxAction != 0) {
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        performContextMenuAction(ctxAction);
+                        return true;
+                    }
+                    return action == KeyEvent.ACTION_UP;
+                }
+            }
+
             int namedKey = mapNamedKeyCode(keyCode);
             int unicode = event.getUnicodeChar();
             boolean isPrintable = unicode != 0
@@ -647,8 +797,10 @@ public final class OnyxImeView extends View {
                 } else if (namedKey == KEY_BACKSPACE) {
                     lastComposing = "";
                     BaseInputConnection.removeComposingSpans(ed);
-                    int selStart = Math.max(0, Selection.getSelectionStart(ed));
-                    int selEnd = Math.max(selStart, Selection.getSelectionEnd(ed));
+                    int s = Math.max(0, Selection.getSelectionStart(ed));
+                    int e = Math.max(0, Selection.getSelectionEnd(ed));
+                    int selStart = Math.min(s, e);
+                    int selEnd = Math.max(s, e);
                     if (selEnd > selStart) {
                         ed.delete(selStart, selEnd);
                         Selection.setSelection(ed, selStart);
@@ -665,8 +817,10 @@ public final class OnyxImeView extends View {
                 } else if (namedKey == KEY_DELETE) {
                     lastComposing = "";
                     BaseInputConnection.removeComposingSpans(ed);
-                    int selStart = Math.max(0, Selection.getSelectionStart(ed));
-                    int selEnd = Math.max(selStart, Selection.getSelectionEnd(ed));
+                    int s = Math.max(0, Selection.getSelectionStart(ed));
+                    int e = Math.max(0, Selection.getSelectionEnd(ed));
+                    int selStart = Math.min(s, e);
+                    int selEnd = Math.max(s, e);
                     if (selEnd > selStart) {
                         ed.delete(selStart, selEnd);
                         Selection.setSelection(ed, selStart);
@@ -678,9 +832,50 @@ public final class OnyxImeView extends View {
                 } else {
                     flushComposingAsCommit();
                     BaseInputConnection.removeComposingSpans(ed);
+                    if (!ctrl) {
+                        int anchor = Math.max(0, Selection.getSelectionStart(ed));
+                        int focus = Math.max(0, Selection.getSelectionEnd(ed));
+                        if (namedKey == KEY_ARROW_LEFT) {
+                            if (!shift && anchor != focus) {
+                                Selection.setSelection(ed, Math.min(anchor, focus));
+                            } else if (focus > 0) {
+                                int cp = Character.codePointBefore(ed, focus);
+                                int next = focus - Character.charCount(cp);
+                                if (shift) {
+                                    Selection.setSelection(ed, anchor, next);
+                                } else {
+                                    Selection.setSelection(ed, next);
+                                }
+                            }
+                        } else if (namedKey == KEY_ARROW_RIGHT) {
+                            if (!shift && anchor != focus) {
+                                Selection.setSelection(ed, Math.max(anchor, focus));
+                            } else if (focus < ed.length()) {
+                                int cp = Character.codePointAt(ed, focus);
+                                int next = focus + Character.charCount(cp);
+                                if (shift) {
+                                    Selection.setSelection(ed, anchor, next);
+                                } else {
+                                    Selection.setSelection(ed, next);
+                                }
+                            }
+                        } else if (namedKey == KEY_HOME) {
+                            if (shift) {
+                                Selection.setSelection(ed, anchor, 0);
+                            } else {
+                                Selection.setSelection(ed, 0);
+                            }
+                        } else if (namedKey == KEY_END) {
+                            if (shift) {
+                                Selection.setSelection(ed, anchor, ed.length());
+                            } else {
+                                Selection.setSelection(ed, ed.length());
+                            }
+                        }
+                    }
                 }
                 if (!dispatchedExplicitDelete) {
-                    dispatch(KIND_KEY, namedKey, 0, "");
+                    dispatch(KIND_KEY, namedKey, mods, "");
                 }
                 notifySelectionChanged();
                 return true;

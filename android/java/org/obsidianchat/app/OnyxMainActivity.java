@@ -67,6 +67,10 @@ public final class OnyxMainActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         try {
+            OnyxNativeComposer.destroy();
+        } catch (Throwable ignored) {
+        }
+        try {
             System.loadLibrary("obsidian_chat");
             nativeOnActivityDestroy();
         } catch (Throwable ignored) {

@@ -61,8 +61,27 @@ impl eframe::App for ObsidianApp {
             return;
         }
         self.last_time_sec = ctx.input(|i| i.time);
+        apply_ime_selection_to_focused(&ctx, crate::android_bridge::take_ime_pre_selection());
         self.frames_drawn = self.frames_drawn.saturating_add(1);
         self.desired_webview = None;
+        self.desired_native_composer = None;
+        if let Some(ev) = crate::android_bridge::take_native_composer_event() {
+            if !self.locked {
+                self.last_activity_at = std::time::Instant::now();
+            }
+            let ev_chat = ev.chat_id;
+            let ev_seq = ev.edit_seq;
+            let ev_height = ev.height_px;
+            let ev_text = ev.text;
+            if let Some(c) = self
+                .active_account_mut()
+                .and_then(|a| a.chats.iter_mut().find(|c| c.id == ev_chat))
+            {
+                c.draft = ev_text.clone();
+            }
+            self.native_composer_height_px = ev_height;
+            self.native_composer_acked = Some((ev_chat, ev_seq, ev_text));
+        }
         if self.screenshot_path.is_none() {
             crate::live::mark_ui_active();
         }
@@ -534,6 +553,7 @@ impl eframe::App for ObsidianApp {
         } else {
             self.desired_webview.take()
         };
+        let webview_open = desired.is_some();
         if self.frames_drawn >= 4 {
             self.teams.sync_embedded(
                 frame,
@@ -578,12 +598,81 @@ impl eframe::App for ObsidianApp {
         }
 
         // Keep Android soft keyboard synchronized AFTER all widgets update focus this frame
+        apply_ime_selection_to_focused(&ctx, crate::android_bridge::take_ime_post_selection());
+        #[cfg(target_os = "android")]
+        {
+            let copied_texts: Vec<String> = ctx.output(|o| {
+                o.commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        egui::OutputCommand::CopyText(t) if !t.is_empty() => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            if let Some(last_copy) = copied_texts.last() {
+                crate::android_bridge::copy_to_clipboard(last_copy);
+            }
+        }
         let wants_kb = ctx.egui_wants_keyboard_input();
         let focused_id = if wants_kb {
             ctx.memory(|m| m.focused()).map(|id| id.value())
         } else {
             None
         };
+        let allow_native_composer = cfg!(target_os = "android")
+            && !overlay_blocking
+            && !self.contact_info_open
+            && !wants_kb
+            && self.frames_drawn >= 4
+            && !webview_open;
+        if allow_native_composer {
+            if let Some(layout) = self.desired_native_composer.take() {
+                let final_draft = self
+                    .active_account()
+                    .and_then(|a| a.chats.iter().find(|c| c.id == layout.chat_id))
+                    .map(|c| c.draft.clone())
+                    .unwrap_or_default();
+                let (push_text, expected_edit_seq) = match self.native_composer_acked.as_ref() {
+                    Some((cid, seq, ack_txt))
+                        if *cid == layout.chat_id && ack_txt == &final_draft =>
+                    {
+                        (false, *seq)
+                    }
+                    Some((cid, seq, _)) if *cid == layout.chat_id => (true, *seq),
+                    _ => (true, 0),
+                };
+                if push_text {
+                    self.native_composer_acked =
+                        Some((layout.chat_id, expected_edit_seq, final_draft.clone()));
+                }
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let spec = crate::android_bridge::NativeComposerSpec {
+                    chat_id: layout.chat_id,
+                    x: (layout.rect.min.x * ppp).round().max(0.0) as i32,
+                    y: (layout.rect.min.y * ppp).round().max(0.0) as i32,
+                    w: (layout.rect.width() * ppp).round().max(1.0) as i32,
+                    h: (layout.rect.height() * ppp).round().max(1.0) as i32,
+                    hint: layout.hint,
+                    font_size_px: layout.font_size_dp * ppp,
+                    text_argb: layout.text_argb,
+                    hint_argb: layout.hint_argb,
+                    accent_argb: layout.accent_argb,
+                    enter_to_send: layout.enter_to_send,
+                    draft_text: final_draft,
+                    push_text,
+                    expected_edit_seq,
+                    focus_request_gen: self.native_composer_focus_gen,
+                };
+                crate::android_bridge::sync_native_composer(Some(spec), false);
+            } else {
+                self.native_composer_acked = None;
+                crate::android_bridge::sync_native_composer(None, true);
+            }
+        } else {
+            self.native_composer_acked = None;
+            crate::android_bridge::sync_native_composer(None, !wants_kb);
+        }
         crate::android_bridge::sync_soft_keyboard_focus(wants_kb, focused_id);
 
         // Persist user changes cleanly
@@ -639,6 +728,23 @@ impl eframe::App for ObsidianApp {
         self.voice_recorder.cancel();
         self.teams.close_all();
         self.flush_save_sync();
+    }
+}
+
+fn apply_ime_selection_to_focused(ctx: &egui::Context, sel: Option<(usize, usize)>) {
+    let Some((start, end)) = sel else {
+        return;
+    };
+    let Some(focused_id) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, focused_id) {
+        let range = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        );
+        state.cursor.set_char_range(Some(range));
+        state.store(ctx, focused_id);
     }
 }
 

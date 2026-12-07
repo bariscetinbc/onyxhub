@@ -203,6 +203,19 @@ pub fn preview_image_path_for_media(path: &str) -> Option<String> {
 
 pub type PendingReceipt = (Option<String>, Option<String>, DeliveryStatus, i64);
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct DesiredNativeComposer {
+    pub chat_id: u64,
+    pub rect: egui::Rect,
+    pub hint: String,
+    pub font_size_dp: f32,
+    pub text_argb: i32,
+    pub hint_argb: i32,
+    pub accent_argb: i32,
+    pub enter_to_send: bool,
+}
+
 pub struct ObsidianApp {
     pub settings: AppSettings,
     pub accounts: Vec<Account>,
@@ -365,6 +378,12 @@ pub struct ObsidianApp {
     pub requested_group_names: HashSet<(u64, String)>,
     pub server_read_receipts: HashMap<u64, bool>,
     pub server_read_receipt_sync_sent: HashSet<u64>,
+    pub composer_long_press: Option<(Instant, egui::Pos2)>,
+    pub composer_action_bar_open: bool,
+    pub desired_native_composer: Option<DesiredNativeComposer>,
+    pub native_composer_acked: Option<(u64, u64, String)>,
+    pub native_composer_height_px: i32,
+    pub native_composer_focus_gen: u32,
     pub translate_rx: Option<MsgAsyncTextRx>,
     pub transcribe_rx: Option<MsgAsyncTextRx>,
 
@@ -769,6 +788,12 @@ impl ObsidianApp {
             requested_group_names: HashSet::new(),
             server_read_receipts: HashMap::new(),
             server_read_receipt_sync_sent: HashSet::new(),
+            composer_long_press: None,
+            composer_action_bar_open: false,
+            desired_native_composer: None,
+            native_composer_acked: None,
+            native_composer_height_px: 0,
+            native_composer_focus_gen: 0,
             translate_rx: None,
             transcribe_rx: None,
 
@@ -5409,7 +5434,8 @@ impl ObsidianApp {
     }
 
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
-        self.window_focused = ctx.input(|i| i.focused);
+        self.window_focused =
+            ctx.input(|i| i.focused) || crate::android_bridge::is_native_composer_window_focused();
 
         // 0. Drain decoded avatar & media images from background worker (paced GPU uploads)
         let max_uploads = if cfg!(target_os = "android") { 4 } else { 8 };
@@ -6642,6 +6668,9 @@ impl ObsidianApp {
         self.multi_select_mode = false;
         self.selected_msg_ids.clear();
         self.schedule_picker_open = false;
+        self.composer_long_press = None;
+        self.composer_action_bar_open = false;
+        self.native_composer_height_px = 0;
         let mut mark_read_batches: Vec<(u64, String, Vec<String>, Option<String>)> = Vec::new();
         let mut details_req: Option<(u64, String, Option<String>, bool)> = None;
         let mut chat_changed = false;
@@ -6945,6 +6974,7 @@ impl ObsidianApp {
         if let Some((msg_id, draft)) = found {
             self.editing_message_id = Some(msg_id);
             self.replying_to = None;
+            self.native_composer_focus_gen = self.native_composer_focus_gen.wrapping_add(1);
             crate::android_bridge::sync_ime_text(&draft, draft.encode_utf16().count());
             true
         } else {
@@ -7187,6 +7217,9 @@ impl ObsidianApp {
                 }
             }
         }
+        self.composer_long_press = None;
+        self.composer_action_bar_open = false;
+        self.native_composer_height_px = 0;
 
         if let Some((chat_jid, wa_id, new_text)) = live_edit_target {
             if let Some(live) = &self.live {

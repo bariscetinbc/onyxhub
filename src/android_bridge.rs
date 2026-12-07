@@ -36,25 +36,83 @@ pub struct IncomingShare {
     pub file_path: Option<String>,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct NativeComposerSpec {
+    pub chat_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub hint: String,
+    pub font_size_px: f32,
+    pub text_argb: i32,
+    pub hint_argb: i32,
+    pub accent_argb: i32,
+    pub enter_to_send: bool,
+    pub draft_text: String,
+    pub push_text: bool,
+    pub expected_edit_seq: u64,
+    pub focus_request_gen: u32,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct NativeComposerEvent {
+    pub chat_id: u64,
+    pub edit_seq: u64,
+    pub text: String,
+    pub height_px: i32,
+}
+
+pub fn color32_to_argb(c: egui::Color32) -> i32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    (((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)) as i32
+}
+
 #[cfg(any(target_os = "android", test))]
-fn decode_ime_event(kind: i32, arg1: i32, arg2: i32, text: String) -> Option<egui::Event> {
+#[derive(Clone, Debug, PartialEq)]
+enum DecodedImeAction {
+    Egui(egui::Event),
+    SetSelection { start: usize, end: usize },
+}
+
+#[cfg(any(target_os = "android", test))]
+fn decode_ime_event(kind: i32, arg1: i32, arg2: i32, text: String) -> Option<DecodedImeAction> {
     const KIND_PREEDIT: i32 = 1;
     const KIND_COMMIT: i32 = 2;
     const KIND_DELETE_SURROUNDING: i32 = 3;
     const KIND_KEY: i32 = 4;
+    const KIND_SELECTION: i32 = 5;
+    const KIND_ACTION: i32 = 6;
+
+    const ACTION_SELECT_ALL: i32 = 1;
+    const ACTION_COPY: i32 = 2;
+    const ACTION_CUT: i32 = 3;
+    const ACTION_PASTE: i32 = 4;
+
+    const MOD_SHIFT: i32 = 1;
+    const MOD_CTRL: i32 = 2;
+    const MOD_ALT: i32 = 4;
 
     match kind {
-        KIND_PREEDIT => Some(egui::Event::Ime(egui::ImeEvent::Preedit {
-            text,
-            active_range_chars: None,
-        })),
-        KIND_COMMIT => Some(egui::Event::Ime(egui::ImeEvent::Commit(text))),
+        KIND_PREEDIT => Some(DecodedImeAction::Egui(egui::Event::Ime(
+            egui::ImeEvent::Preedit {
+                text,
+                active_range_chars: None,
+            },
+        ))),
+        KIND_COMMIT => Some(DecodedImeAction::Egui(egui::Event::Ime(
+            egui::ImeEvent::Commit(text),
+        ))),
         KIND_DELETE_SURROUNDING => {
             if arg1 > 0 || arg2 > 0 {
-                Some(egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
-                    before_chars: arg1.max(0) as usize,
-                    after_chars: arg2.max(0) as usize,
-                }))
+                Some(DecodedImeAction::Egui(egui::Event::Ime(
+                    egui::ImeEvent::DeleteSurrounding {
+                        before_chars: arg1.max(0) as usize,
+                        after_chars: arg2.max(0) as usize,
+                    },
+                )))
             } else {
                 None
             }
@@ -73,14 +131,43 @@ fn decode_ime_event(kind: i32, arg1: i32, arg2: i32, text: String) -> Option<egu
                 10 => egui::Key::End,
                 _ => return None,
             };
-            Some(egui::Event::Key {
+            let shift = (arg2 & MOD_SHIFT) != 0;
+            let ctrl = (arg2 & MOD_CTRL) != 0;
+            let alt = (arg2 & MOD_ALT) != 0;
+            let modifiers = egui::Modifiers {
+                alt,
+                ctrl,
+                shift,
+                mac_cmd: false,
+                command: ctrl,
+            };
+            Some(DecodedImeAction::Egui(egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            })
+                modifiers,
+            }))
         }
+        KIND_SELECTION => Some(DecodedImeAction::SetSelection {
+            start: arg1.max(0) as usize,
+            end: arg2.max(0) as usize,
+        }),
+        KIND_ACTION => match arg1 {
+            ACTION_SELECT_ALL => Some(DecodedImeAction::Egui(egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            })),
+            ACTION_COPY => Some(DecodedImeAction::Egui(egui::Event::Copy)),
+            ACTION_CUT => Some(DecodedImeAction::Egui(egui::Event::Cut)),
+            ACTION_PASTE => {
+                (!text.is_empty()).then_some(DecodedImeAction::Egui(egui::Event::Paste(text)))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -117,7 +204,8 @@ mod imp {
     use winit::platform::android::activity::AndroidApp;
 
     use super::{
-        AndroidNotifAction, AndroidWebNav, IncomingShare, decode_ime_event, parse_rgba_blob,
+        AndroidNotifAction, AndroidWebNav, DecodedImeAction, IncomingShare, NativeComposerEvent,
+        NativeComposerSpec, decode_ime_event, parse_rgba_blob,
     };
 
     static ANDROID_APP: OnceLock<RwLock<Option<AndroidApp>>> = OnceLock::new();
@@ -125,11 +213,22 @@ mod imp {
     static KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
     static IME_TEXT_SYNCED: AtomicBool = AtomicBool::new(false);
     static WEBVIEW_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static NATIVE_COMPOSER_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static NATIVE_COMPOSER_WIN_FOCUSED: AtomicBool = AtomicBool::new(false);
+    static NATIVE_COMPOSER_REGISTERED: AtomicBool = AtomicBool::new(false);
+    static NATIVE_COMPOSER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static NATIVE_COMPOSER_LAST_STATE: OnceLock<
+        Mutex<Option<(u64, i32, i32, i32, i32, u64, u32, i32, i32, i32, bool, u32)>>,
+    > = OnceLock::new();
+    static NATIVE_COMPOSER_INCOMING: OnceLock<Mutex<Option<NativeComposerEvent>>> = OnceLock::new();
+    static NATIVE_COMPOSER_SEND_CHAT: AtomicU64 = AtomicU64::new(0);
     static BIOMETRIC_AVAIL_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
     static IME_VIEW: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
     static EMOJI_RENDERER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
     static WEBVIEW_HOST_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
-    static IME_QUEUE: OnceLock<Mutex<Vec<egui::Event>>> = OnceLock::new();
+    static IME_QUEUE: OnceLock<Mutex<Vec<DecodedImeAction>>> = OnceLock::new();
+    static IME_PRE_SELECTION: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
+    static IME_POST_SELECTION: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
     static IME_NATIVE_REGISTERED: AtomicBool = AtomicBool::new(false);
     static IME_VIEW_READY: AtomicBool = AtomicBool::new(false);
     static LAST_FOCUSED_ID: AtomicU64 = AtomicU64::new(0);
@@ -215,13 +314,13 @@ mod imp {
         ime_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(egui::Event::Key {
+            .push(DecodedImeAction::Egui(egui::Event::Key {
                 key: egui::Key::BrowserBack,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            });
+            }));
         ctx.request_repaint();
         true
     }
@@ -306,6 +405,15 @@ mod imp {
         IME_TEXT_SYNCED.store(false, Ordering::Release);
         LAST_FOCUSED_ID.store(0, Ordering::Release);
         WEBVIEW_VISIBLE.store(false, Ordering::Release);
+        NATIVE_COMPOSER_VISIBLE.store(false, Ordering::Release);
+        NATIVE_COMPOSER_WIN_FOCUSED.store(false, Ordering::Release);
+        *native_composer_last_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *native_composer_incoming()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        NATIVE_COMPOSER_SEND_CHAT.store(0, Ordering::Release);
         *webview_last_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
@@ -461,8 +569,16 @@ mod imp {
         IME_VIEW.get_or_init(|| Mutex::new(None))
     }
 
-    fn ime_queue() -> &'static Mutex<Vec<egui::Event>> {
+    fn ime_queue() -> &'static Mutex<Vec<DecodedImeAction>> {
         IME_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn ime_pre_selection_slot() -> &'static Mutex<Option<(usize, usize)>> {
+        IME_PRE_SELECTION.get_or_init(|| Mutex::new(None))
+    }
+
+    fn ime_post_selection_slot() -> &'static Mutex<Option<(usize, usize)>> {
+        IME_POST_SELECTION.get_or_init(|| Mutex::new(None))
     }
 
     extern "system" fn android_ime_on_event<'local>(
@@ -844,9 +960,12 @@ mod imp {
     }
 
     pub fn sync_soft_keyboard_focus(wants_keyboard: bool, focused_id: Option<u64>) {
-        // When an embedded Android WebView is visible, let Android's WebView manage the IME
-        // so tapping text fields inside Microsoft Teams / Slack never gets closed by egui.
-        if WEBVIEW_VISIBLE.load(Ordering::Relaxed) && !wants_keyboard {
+        // When an embedded Android WebView or native composer EditText is visible, let Android's
+        // native view manage the IME so tapping fields inside them never gets closed by egui.
+        if (WEBVIEW_VISIBLE.load(Ordering::Relaxed)
+            || NATIVE_COMPOSER_VISIBLE.load(Ordering::Relaxed))
+            && !wants_keyboard
+        {
             if KEYBOARD_SHOWN.swap(false, Ordering::Relaxed) {
                 LAST_FOCUSED_ID.store(0, Ordering::Relaxed);
                 run_on_activity_main_thread(|env, _activity| {
@@ -937,9 +1056,14 @@ mod imp {
     }
 
     pub fn sync_ime_text(text: &str, cursor_utf16: usize) {
+        sync_ime_selection(text, cursor_utf16, cursor_utf16);
+    }
+
+    pub fn sync_ime_selection(text: &str, sel_start_utf16: usize, sel_end_utf16: usize) {
         IME_TEXT_SYNCED.store(true, Ordering::Release);
         let text_owned = text.to_owned();
-        let cursor = cursor_utf16.min(i32::MAX as usize) as i32;
+        let a = sel_start_utf16.min(i32::MAX as usize) as i32;
+        let b = sel_end_utf16.min(i32::MAX as usize) as i32;
         run_on_activity_main_thread(move |env, activity| {
             if !ensure_ime_view(env, activity) {
                 return;
@@ -958,8 +1082,8 @@ mod imp {
                 let _ = env.call_method(
                     &view,
                     jni_str!("setTextFromApp"),
-                    jni_sig!("(Ljava/lang/String;I)V"),
-                    &[JValue::Object(&j_text), JValue::Int(cursor)],
+                    jni_sig!("(Ljava/lang/String;II)V"),
+                    &[JValue::Object(&j_text), JValue::Int(a), JValue::Int(b)],
                 );
             }
             clear_if_exception(env);
@@ -1002,14 +1126,333 @@ mod imp {
                 .events
                 .retain(|ev| !matches!(ev, egui::Event::Text(_)));
         }
-        let mut drained = {
+        let drained = {
             let mut q = ime_queue().lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
                 return;
             }
             std::mem::take(&mut *q)
         };
-        raw_input.events.append(&mut drained);
+        let mut saw_event = false;
+        let mut pre_sel: Option<(usize, usize)> = None;
+        let mut post_sel: Option<(usize, usize)> = None;
+        for action in drained {
+            match action {
+                DecodedImeAction::Egui(ev) => {
+                    raw_input.events.push(ev);
+                    saw_event = true;
+                }
+                DecodedImeAction::SetSelection { start, end } => {
+                    if saw_event {
+                        post_sel = Some((start, end));
+                    } else {
+                        pre_sel = Some((start, end));
+                    }
+                }
+            }
+        }
+        if let Some(s) = pre_sel {
+            *ime_pre_selection_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(s);
+        }
+        if let Some(s) = post_sel {
+            *ime_post_selection_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(s);
+        }
+    }
+
+    pub fn take_ime_pre_selection() -> Option<(usize, usize)> {
+        ime_pre_selection_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn take_ime_post_selection() -> Option<(usize, usize)> {
+        ime_post_selection_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn read_from_clipboard() -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let posted = run_on_activity_main_thread(move |env, activity| {
+            let mut out = String::new();
+            let _ = (|| -> jni::errors::Result<()> {
+                let loader = env
+                    .call_method(
+                        activity,
+                        jni_str!("getClassLoader"),
+                        jni_sig!("()Ljava/lang/ClassLoader;"),
+                        &[],
+                    )?
+                    .l()?;
+                if !loader.is_null() {
+                    let cls_name = env.new_string("org.obsidianchat.app.OnyxImeView")?;
+                    let cls_obj = env
+                        .call_method(
+                            &loader,
+                            jni_str!("loadClass"),
+                            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                            &[JValue::Object(&cls_name)],
+                        )?
+                        .l()?;
+                    if !cls_obj.is_null() {
+                        let cls = env.cast_local::<JClass>(cls_obj)?;
+                        let jstr_obj = env
+                            .call_static_method(
+                                &cls,
+                                jni_str!("readClipboardText"),
+                                jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                                &[JValue::Object(activity)],
+                            )?
+                            .l()?;
+                        if !jstr_obj.is_null() {
+                            let jstr = env.cast_local::<JString>(jstr_obj)?;
+                            out = jstr.try_to_string(env).unwrap_or_default();
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            clear_if_exception(env);
+            let _ = tx.send(out);
+        });
+        if !posted {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_millis(250))
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    fn native_composer_last_state()
+    -> &'static Mutex<Option<(u64, i32, i32, i32, i32, u64, u32, i32, i32, i32, bool, u32)>> {
+        NATIVE_COMPOSER_LAST_STATE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn native_composer_incoming() -> &'static Mutex<Option<NativeComposerEvent>> {
+        NATIVE_COMPOSER_INCOMING.get_or_init(|| Mutex::new(None))
+    }
+
+    extern "system" fn android_composer_on_text<'local>(
+        mut unowned_env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        chat_id: jni::sys::jlong,
+        edit_seq: jni::sys::jlong,
+        text: JString<'local>,
+        height_px: jni::sys::jint,
+    ) {
+        let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+            let text_str = if text.is_null() {
+                String::new()
+            } else {
+                text.try_to_string(env).unwrap_or_default()
+            };
+            *native_composer_incoming()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(NativeComposerEvent {
+                chat_id: chat_id.max(0) as u64,
+                edit_seq: edit_seq.max(0) as u64,
+                text: text_str,
+                height_px: height_px.max(0),
+            });
+            if let Some(ctx) = get_egui_ctx() {
+                ctx.request_repaint();
+            }
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    extern "system" fn android_composer_on_send<'local>(
+        _unowned_env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        chat_id: jni::sys::jlong,
+    ) {
+        NATIVE_COMPOSER_SEND_CHAT.store(chat_id.max(0) as u64, Ordering::Release);
+        if let Some(ctx) = get_egui_ctx() {
+            ctx.request_repaint();
+        }
+    }
+
+    extern "system" fn android_composer_on_window_focus<'local>(
+        _unowned_env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        focused: jni::sys::jboolean,
+    ) {
+        NATIVE_COMPOSER_WIN_FOCUSED.store(focused, Ordering::Release);
+        if let Some(ctx) = get_egui_ctx() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ensure_native_composer_class<'local>(
+        env: &mut jni::Env<'local>,
+        activity: &JObject<'_>,
+    ) -> jni::errors::Result<Option<JClass<'local>>> {
+        let Some(cls) = load_app_class(
+            env,
+            activity,
+            &NATIVE_COMPOSER_CLS,
+            "org.obsidianchat.app.OnyxNativeComposer",
+        )?
+        else {
+            return Ok(None);
+        };
+        if !NATIVE_COMPOSER_REGISTERED.load(Ordering::Acquire) {
+            let methods = [
+                unsafe {
+                    NativeMethod::from_raw_parts(
+                        jni_str!("nativeOnComposerText"),
+                        jni_str!("(JJLjava/lang/String;I)V"),
+                        android_composer_on_text as *mut std::ffi::c_void,
+                    )
+                },
+                unsafe {
+                    NativeMethod::from_raw_parts(
+                        jni_str!("nativeOnComposerSend"),
+                        jni_str!("(J)V"),
+                        android_composer_on_send as *mut std::ffi::c_void,
+                    )
+                },
+                unsafe {
+                    NativeMethod::from_raw_parts(
+                        jni_str!("nativeOnComposerWindowFocus"),
+                        jni_str!("(Z)V"),
+                        android_composer_on_window_focus as *mut std::ffi::c_void,
+                    )
+                },
+            ];
+            unsafe {
+                env.register_native_methods(&cls, &methods)?;
+            }
+            NATIVE_COMPOSER_REGISTERED.store(true, Ordering::Release);
+        }
+        Ok(Some(cls))
+    }
+
+    pub fn sync_native_composer(desired: Option<NativeComposerSpec>, hide_keyboard_on_hide: bool) {
+        if get_android_app().is_none() {
+            return;
+        }
+        if let Some(spec) = desired {
+            let key = (
+                spec.chat_id,
+                spec.x,
+                spec.y,
+                spec.w,
+                spec.h,
+                fnv1a_url_hash(&spec.hint),
+                spec.font_size_px.to_bits(),
+                spec.text_argb,
+                spec.hint_argb,
+                spec.accent_argb,
+                spec.enter_to_send,
+                spec.focus_request_gen,
+            );
+            {
+                let mut last = native_composer_last_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !spec.push_text
+                    && NATIVE_COMPOSER_VISIBLE.load(Ordering::Relaxed)
+                    && *last == Some(key)
+                {
+                    return;
+                }
+                *last = Some(key);
+            }
+            NATIVE_COMPOSER_VISIBLE.store(true, Ordering::Relaxed);
+            run_on_activity_main_thread(move |env, activity| {
+                let res = (|| -> jni::errors::Result<()> {
+                    let Some(cls) = ensure_native_composer_class(env, activity)? else {
+                        return Ok(());
+                    };
+                    clear_ime_view_focus_on_env(env);
+                    let j_hint = env.new_string(&spec.hint)?;
+                    let j_draft = env.new_string(&spec.draft_text)?;
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("sync"),
+                        jni_sig!("(Landroid/app/Activity;JIIIILjava/lang/String;FIIIZZLjava/lang/String;JI)V"),
+                        &[
+                            JValue::Object(activity),
+                            JValue::Long(spec.chat_id as i64),
+                            JValue::Int(spec.x),
+                            JValue::Int(spec.y),
+                            JValue::Int(spec.w),
+                            JValue::Int(spec.h),
+                            JValue::Object(&j_hint),
+                            JValue::Float(spec.font_size_px),
+                            JValue::Int(spec.text_argb),
+                            JValue::Int(spec.hint_argb),
+                            JValue::Int(spec.accent_argb),
+                            JValue::Bool(spec.enter_to_send),
+                            JValue::Bool(spec.push_text),
+                            JValue::Object(&j_draft),
+                            JValue::Long(spec.expected_edit_seq as i64),
+                            JValue::Int(spec.focus_request_gen as i32),
+                        ],
+                    )?;
+                    Ok(())
+                })();
+                if res.is_err() {
+                    clear_if_exception(env);
+                }
+            });
+        } else {
+            let was_visible = NATIVE_COMPOSER_VISIBLE.swap(false, Ordering::Relaxed);
+            let had_state = {
+                let mut last = native_composer_last_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                last.take().is_some()
+            };
+            NATIVE_COMPOSER_WIN_FOCUSED.store(false, Ordering::Relaxed);
+            if !was_visible && !had_state {
+                return;
+            }
+            run_on_activity_main_thread(move |env, activity| {
+                let res = (|| -> jni::errors::Result<()> {
+                    let Some(cls) = ensure_native_composer_class(env, activity)? else {
+                        return Ok(());
+                    };
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("hide"),
+                        jni_sig!("(Landroid/app/Activity;Z)V"),
+                        &[
+                            JValue::Object(activity),
+                            JValue::Bool(hide_keyboard_on_hide),
+                        ],
+                    )?;
+                    Ok(())
+                })();
+                if res.is_err() {
+                    clear_if_exception(env);
+                }
+            });
+        }
+    }
+
+    pub fn take_native_composer_event() -> Option<NativeComposerEvent> {
+        native_composer_incoming()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn take_native_composer_send() -> Option<u64> {
+        let chat_id = NATIVE_COMPOSER_SEND_CHAT.swap(0, Ordering::AcqRel);
+        (chat_id > 0).then_some(chat_id)
+    }
+
+    pub fn is_native_composer_window_focused() -> bool {
+        NATIVE_COMPOSER_WIN_FOCUSED.load(Ordering::Acquire)
     }
 
     fn query_real_window_insets_px(app: &AndroidApp) -> Option<(f32, f32)> {
@@ -2808,10 +3251,20 @@ mod imp {
     pub fn register_egui_ctx(_ctx: egui::Context) {}
     pub fn install_android_system_fonts(_ctx: &egui::Context) {}
     pub fn drain_ime_events(_raw_input: &mut egui::RawInput) {}
+    pub fn take_ime_pre_selection() -> Option<(usize, usize)> {
+        None
+    }
+    pub fn take_ime_post_selection() -> Option<(usize, usize)> {
+        None
+    }
     pub fn sync_soft_keyboard(_wants_keyboard: bool) {}
     pub fn sync_soft_keyboard_focus(_wants_keyboard: bool, _focused_id: Option<u64>) {}
     pub fn sync_ime_text(_text: &str, _cursor_utf16: usize) {}
+    pub fn sync_ime_selection(_text: &str, _sel_start_utf16: usize, _sel_end_utf16: usize) {}
     pub fn ensure_keyboard_visible() {}
+    pub fn read_from_clipboard() -> Option<String> {
+        None
+    }
     pub fn render_emoji_rgba(_cluster: &str, _size_px: u32) -> Option<egui::ColorImage> {
         None
     }
@@ -2900,6 +3353,20 @@ mod imp {
     pub fn android_webview_sync(_desired: Option<(u64, String, i32, i32, i32, i32)>) {}
     pub fn android_webview_nav(_account_id: u64, _action: AndroidWebNav) {}
     pub fn android_webview_close_all() {}
+    pub fn sync_native_composer(
+        _desired: Option<super::NativeComposerSpec>,
+        _hide_keyboard_on_hide: bool,
+    ) {
+    }
+    pub fn take_native_composer_event() -> Option<super::NativeComposerEvent> {
+        None
+    }
+    pub fn take_native_composer_send() -> Option<u64> {
+        None
+    }
+    pub fn is_native_composer_window_focused() -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -3052,15 +3519,18 @@ pub use imp::{
     android_request_notification_permission, android_updates_dir, android_webview_close_all,
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
     copy_to_clipboard, drain_android_notif_actions, drain_ime_events, ensure_keyboard_visible,
-    install_android_system_fonts, is_insets_refresh_active, move_task_to_back, open_url,
-    poll_android_incoming_share, register_egui_ctx, render_emoji_rgba, safe_insets_dp,
-    set_android_background_enabled, start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text,
-    sync_soft_keyboard, sync_soft_keyboard_focus, take_android_biometric_unlocked,
+    install_android_system_fonts, is_insets_refresh_active, is_native_composer_window_focused,
+    move_task_to_back, open_url, poll_android_incoming_share, read_from_clipboard,
+    register_egui_ctx, render_emoji_rgba, safe_insets_dp, set_android_background_enabled,
+    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_selection, sync_ime_text,
+    sync_native_composer, sync_soft_keyboard, sync_soft_keyboard_focus,
+    take_android_biometric_unlocked, take_ime_post_selection, take_ime_pre_selection,
+    take_native_composer_event, take_native_composer_send,
 };
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_ime_event, parse_rgba_blob};
+    use super::{DecodedImeAction, decode_ime_event, parse_rgba_blob};
 
     #[test]
     fn parses_android_emoji_rgba_blob() {
@@ -3090,42 +3560,111 @@ mod tests {
         let turkish = "çğıİöşüÇĞIİÖŞÜ — Merhaba!";
         assert_eq!(
             decode_ime_event(1, 0, 0, "şğ".to_owned()),
-            Some(egui::Event::Ime(egui::ImeEvent::Preedit {
-                text: "şğ".to_owned(),
-                active_range_chars: None,
-            }))
+            Some(DecodedImeAction::Egui(egui::Event::Ime(
+                egui::ImeEvent::Preedit {
+                    text: "şğ".to_owned(),
+                    active_range_chars: None,
+                }
+            )))
         );
         assert_eq!(
             decode_ime_event(2, 0, 0, turkish.to_owned()),
-            Some(egui::Event::Ime(egui::ImeEvent::Commit(turkish.to_owned())))
+            Some(DecodedImeAction::Egui(egui::Event::Ime(
+                egui::ImeEvent::Commit(turkish.to_owned())
+            )))
         );
         assert_eq!(
             decode_ime_event(3, 2, 1, String::new()),
-            Some(egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
-                before_chars: 2,
-                after_chars: 1,
-            }))
+            Some(DecodedImeAction::Egui(egui::Event::Ime(
+                egui::ImeEvent::DeleteSurrounding {
+                    before_chars: 2,
+                    after_chars: 1,
+                }
+            )))
         );
         assert_eq!(decode_ime_event(3, 0, 0, String::new()), None);
         assert_eq!(
             decode_ime_event(4, 1, 0, String::new()),
-            Some(egui::Event::Key {
+            Some(DecodedImeAction::Egui(egui::Event::Key {
                 key: egui::Key::Backspace,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            })
+            }))
         );
         assert_eq!(
             decode_ime_event(4, 3, 0, String::new()),
-            Some(egui::Event::Key {
+            Some(DecodedImeAction::Egui(egui::Event::Key {
                 key: egui::Key::Enter,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            })
+            }))
         );
+    }
+
+    #[test]
+    fn decodes_selection_modifiers_and_context_actions() {
+        assert_eq!(
+            decode_ime_event(5, 2, 7, String::new()),
+            Some(DecodedImeAction::SetSelection { start: 2, end: 7 })
+        );
+        assert_eq!(
+            decode_ime_event(4, 6, 1, String::new()),
+            Some(DecodedImeAction::Egui(egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }))
+        );
+        assert_eq!(
+            decode_ime_event(4, 5, 2, String::new()),
+            Some(DecodedImeAction::Egui(egui::Event::Key {
+                key: egui::Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            }))
+        );
+        assert_eq!(
+            decode_ime_event(6, 1, 0, String::new()),
+            Some(DecodedImeAction::Egui(egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }))
+        );
+        assert_eq!(
+            decode_ime_event(6, 2, 0, String::new()),
+            Some(DecodedImeAction::Egui(egui::Event::Copy))
+        );
+        assert_eq!(
+            decode_ime_event(6, 3, 0, String::new()),
+            Some(DecodedImeAction::Egui(egui::Event::Cut))
+        );
+        assert_eq!(
+            decode_ime_event(6, 4, 0, "hello".to_owned()),
+            Some(DecodedImeAction::Egui(egui::Event::Paste("hello".to_owned())))
+        );
+        assert_eq!(decode_ime_event(6, 4, 0, String::new()), None);
+    }
+
+    #[test]
+    fn converts_color32_to_android_argb() {
+        assert_eq!(
+            super::color32_to_argb(egui::Color32::from_rgb(0x12, 0x34, 0x56)),
+            0xFF12_3456_u32 as i32
+        );
+        assert_eq!(super::color32_to_argb(egui::Color32::TRANSPARENT), 0);
+        let semi = egui::Color32::from_rgba_unmultiplied(0x80, 0x40, 0xC0, 0x80);
+        let argb = super::color32_to_argb(semi) as u32;
+        assert_eq!((argb >> 24) & 0xFF, 0x80);
     }
 }

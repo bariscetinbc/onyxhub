@@ -1303,6 +1303,18 @@ pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
     }
 }
 
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::read_from_clipboard()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut cb = arboard::Clipboard::new().ok()?;
+        cb.get_text().ok().filter(|s| !s.is_empty())
+    }
+}
+
 /// Opens a local file or folder in the operating system's default viewer.
 pub fn open_local_file(path: &Path) {
     #[cfg(target_os = "android")]
