@@ -2,6 +2,15 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.0.5
+
+### Android High-DPI & Tall-Screen Scaling Fix (Poco F8 Ultra / HyperOS)
+- **Live Display Metrics & Aspect Support**: Declared full multi-density and tall-screen aspect ratio (`android.max_aspect` 2.6, `supports-screens` with `anyDensity`) and wired `onConfigurationChanged` so display size, orientation, or resolution changes refresh scaling immediately.
+- **Accurate High-DPI & Surface Ratio Scaling**: Queried Android `DisplayMetrics` and window-to-surface dimensions directly to prevent undersized/oversized UI on high-DPI displays (such as 1200×2608 Poco F8 Ultra screens), while keeping native composer overlays, embedded web views, and system safe-area insets pixel-aligned.
+- **Expanded Display Scale Controls**: Widened Display Scale / Interface Zoom from `50%` to `200%` with mobile quick preset buttons (`85%`, `100%`, `115%`) and live auto-scale readout in Settings.
+
+---
+
 ## v3.0.2
 
 ### Native Android Keyboard, Text Selection & Stability Fixes

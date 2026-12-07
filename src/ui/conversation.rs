@@ -8200,7 +8200,7 @@ fn render_composer_text_edit(
             "Message"
         };
         let font_sz = 15.5_f32;
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let sy = crate::android_bridge::android_window_scale_y(ui.ctx().pixels_per_point());
         let draft_snapshot = app
             .active_account()
             .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
@@ -8209,7 +8209,7 @@ fn render_composer_text_edit(
         let height_dp = if draft_snapshot.is_empty() || app.native_composer_height_px <= 0 {
             38.0
         } else {
-            (app.native_composer_height_px as f32 / ppp).clamp(38.0, 112.0)
+            (app.native_composer_height_px as f32 / sy).clamp(38.0, 112.0)
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(input_w, height_dp), Sense::click());
         if crate::android_bridge::take_native_composer_send() == Some(chat_id) {

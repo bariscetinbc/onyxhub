@@ -1074,7 +1074,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .color(palette.text),
             );
             if ui.small_button(" - ").clicked() {
-                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(step).max(70);
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(step).max(50);
                 app.dirty = true;
             }
             let zoom_id = egui::Id::unique("settings-zoom-input");
@@ -1104,7 +1104,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let pressed_enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if resp.lost_focus() || pressed_enter {
                 if let Ok(parsed) = buf.trim().parse::<u16>() {
-                    let clamped = parsed.clamp(70, 150);
+                    let clamped = parsed.clamp(50, 200);
                     app.settings.zoom_percent = clamped;
                     app.dirty = true;
                     buf = clamped.to_string();
@@ -1115,12 +1115,24 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             ui.label(RichText::new("%").size(13.0).strong().color(palette.accent));
             if ui.small_button(" + ").clicked() {
-                app.settings.zoom_percent = (app.settings.zoom_percent + step).min(150);
+                app.settings.zoom_percent = (app.settings.zoom_percent + step).min(200);
                 buf = app.settings.zoom_percent.to_string();
                 last_seen = app.settings.zoom_percent;
                 app.dirty = true;
             }
-            if ui.small_button("Reset").clicked() {
+            if is_mobile {
+                for preset in [85u16, 100, 115] {
+                    if ui
+                        .selectable_label(app.settings.zoom_percent == preset, format!("{preset}%"))
+                        .clicked()
+                    {
+                        app.settings.zoom_percent = preset;
+                        buf = preset.to_string();
+                        last_seen = preset;
+                        app.dirty = true;
+                    }
+                }
+            } else if ui.small_button("Reset").clicked() {
                 app.settings.zoom_percent = 100;
                 buf = "100".to_owned();
                 last_seen = 100;
@@ -1129,6 +1141,22 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(zoom_id, (last_seen, buf)));
         });
+        if is_mobile {
+            if let Some(m) = crate::android_bridge::android_display_metrics() {
+                let user_zoom = (app.settings.zoom_percent as f32 / 100.0).clamp(0.50, 2.00);
+                let eff_ppp = crate::android_bridge::compute_android_target_ppp(m, user_zoom);
+                ui.label(
+                    RichText::new(format!(
+                        "Auto-scaled for {}×{} ({:.2}×)",
+                        m.surface_w_px.round() as i32,
+                        m.surface_h_px.round() as i32,
+                        eff_ppp
+                    ))
+                    .size(11.5)
+                    .color(palette.dim),
+                );
+            }
+        }
     });
 
     settings_card(ui, palette, "Layout & Navigation", |ui| {

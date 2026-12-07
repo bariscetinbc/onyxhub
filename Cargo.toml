@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-chat"
-version = "3.0.2"
+version = "3.0.5"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/bariscetinbc/onyxhub"

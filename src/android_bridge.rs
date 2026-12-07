@@ -70,6 +70,70 @@ pub fn color32_to_argb(c: egui::Color32) -> i32 {
     (((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)) as i32
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AndroidDisplayMetrics {
+    pub density: f32,
+    pub font_scale: f32,
+    pub window_w_px: f32,
+    pub window_h_px: f32,
+    pub surface_w_px: f32,
+    pub surface_h_px: f32,
+}
+
+pub fn compute_android_target_ppp(m: AndroidDisplayMetrics, user_zoom: f32) -> f32 {
+    let short_surface = m.surface_w_px.min(m.surface_h_px);
+    let mut density = if m.density.is_finite() && (0.75..=6.0).contains(&m.density) {
+        m.density
+    } else if short_surface > 64.0 {
+        (short_surface / 400.0).clamp(1.0, 5.0)
+    } else {
+        1.0
+    };
+    if short_surface >= 1000.0 && density <= 1.25 {
+        density = (short_surface / 400.0).clamp(2.0, 4.0);
+    }
+    let surface_ratio = if m.window_w_px > 64.0 && m.surface_w_px > 64.0 {
+        (m.surface_w_px / m.window_w_px).clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    let mut base_ppp = density * surface_ratio;
+    if short_surface >= 1000.0 {
+        base_ppp = base_ppp.min(short_surface / 360.0);
+    }
+    (base_ppp * user_zoom.clamp(0.50, 2.00)).clamp(0.75, 8.0)
+}
+
+pub fn compute_android_window_scales(m: AndroidDisplayMetrics) -> (f32, f32) {
+    let sx = if m.window_w_px > 64.0 && m.surface_w_px > 64.0 {
+        (m.window_w_px / m.surface_w_px).clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    let sy = if m.window_h_px > 64.0 && m.surface_h_px > 64.0 {
+        (m.window_h_px / m.surface_h_px).clamp(0.4, 2.5)
+    } else {
+        sx
+    };
+    (sx, sy)
+}
+
+pub fn map_egui_rect_to_android_px(
+    rect: egui::Rect,
+    ppp: f32,
+    m: AndroidDisplayMetrics,
+) -> (i32, i32, i32, i32) {
+    let (sx, sy) = compute_android_window_scales(m);
+    let px_x = ppp.max(0.5) * sx;
+    let px_y = ppp.max(0.5) * sy;
+    (
+        (rect.min.x * px_x).round().max(0.0) as i32,
+        (rect.min.y * px_y).round().max(0.0) as i32,
+        (rect.width() * px_x).round().max(1.0) as i32,
+        (rect.height() * px_y).round().max(1.0) as i32,
+    )
+}
+
 #[cfg(any(target_os = "android", test))]
 #[derive(Clone, Debug, PartialEq)]
 enum DecodedImeAction {
@@ -204,8 +268,10 @@ mod imp {
     use winit::platform::android::activity::AndroidApp;
 
     use super::{
-        AndroidNotifAction, AndroidWebNav, DecodedImeAction, IncomingShare, NativeComposerEvent,
-        NativeComposerSpec, decode_ime_event, parse_rgba_blob,
+        AndroidDisplayMetrics, AndroidNotifAction, AndroidWebNav, DecodedImeAction, IncomingShare,
+        NativeComposerEvent, NativeComposerSpec, compute_android_target_ppp,
+        compute_android_window_scales, decode_ime_event, map_egui_rect_to_android_px,
+        parse_rgba_blob,
     };
 
     static ANDROID_APP: OnceLock<RwLock<Option<AndroidApp>>> = OnceLock::new();
@@ -235,6 +301,8 @@ mod imp {
     static INSETS_TYPE_MASK: AtomicI32 = AtomicI32::new(0);
     static INSETS_CACHE: OnceLock<Mutex<(Instant, f32, (f32, f32))>> = OnceLock::new();
     static INSETS_FAST_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    static DISPLAY_METRICS_CACHE: OnceLock<Mutex<(Instant, (i32, i32), AndroidDisplayMetrics)>> =
+        OnceLock::new();
     static APP_VM_PTR: AtomicPtr<jni::sys::JavaVM> = AtomicPtr::new(std::ptr::null_mut());
     static APP_CONTEXT: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
     static BG_SERVICE_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
@@ -418,6 +486,13 @@ mod imp {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(cache) = INSETS_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.0 = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
+            }
+        }
+        if let Some(cache) = DISPLAY_METRICS_CACHE.get() {
             if let Ok(mut guard) = cache.lock() {
                 guard.0 = Instant::now()
                     .checked_sub(Duration::from_secs(10))
@@ -1614,10 +1689,229 @@ mod imp {
         }
     }
 
+    pub(crate) fn invalidate_display_metrics_and_insets() {
+        if let Some(cache) = DISPLAY_METRICS_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.0 = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
+            }
+        }
+        bump_insets_refresh_window();
+    }
+
+    fn query_android_display_metrics(app: &AndroidApp) -> AndroidDisplayMetrics {
+        let (surf_w, surf_h) = app
+            .native_window()
+            .map(|w| (w.width().max(0) as f32, w.height().max(0) as f32))
+            .unwrap_or((0.0, 0.0));
+        let mut metrics = AndroidDisplayMetrics {
+            density: 0.0,
+            font_scale: 1.0,
+            window_w_px: surf_w,
+            window_h_px: surf_h,
+            surface_w_px: surf_w,
+            surface_h_px: surf_h,
+        };
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return metrics;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let res = (|| -> jni::errors::Result<()> {
+                let resources = env
+                    .call_method(
+                        &activity,
+                        jni_str!("getResources"),
+                        jni_sig!("()Landroid/content/res/Resources;"),
+                        &[],
+                    )?
+                    .l()?;
+                if !resources.is_null() {
+                    if let Ok(dm_val) = env.call_method(
+                        &resources,
+                        jni_str!("getDisplayMetrics"),
+                        jni_sig!("()Landroid/util/DisplayMetrics;"),
+                        &[],
+                    ) {
+                        if let Ok(dm) = dm_val.l() {
+                            if !dm.is_null() {
+                                if let Ok(d) = env
+                                    .get_field(&dm, jni_str!("density"), jni_sig!("F"))
+                                    .and_then(|v| v.f())
+                                {
+                                    if d.is_finite() && d > 0.0 {
+                                        metrics.density = d;
+                                    }
+                                }
+                                let dm_w = env
+                                    .get_field(&dm, jni_str!("widthPixels"), jni_sig!("I"))
+                                    .and_then(|v| v.i())
+                                    .unwrap_or(0);
+                                let dm_h = env
+                                    .get_field(&dm, jni_str!("heightPixels"), jni_sig!("I"))
+                                    .and_then(|v| v.i())
+                                    .unwrap_or(0);
+                                if dm_w > 0 && dm_h > 0 {
+                                    metrics.window_w_px = dm_w as f32;
+                                    metrics.window_h_px = dm_h as f32;
+                                }
+                            }
+                        }
+                    }
+                    clear_if_exception(env);
+                    if let Ok(cfg_val) = env.call_method(
+                        &resources,
+                        jni_str!("getConfiguration"),
+                        jni_sig!("()Landroid/content/res/Configuration;"),
+                        &[],
+                    ) {
+                        if let Ok(cfg) = cfg_val.l() {
+                            if !cfg.is_null() {
+                                if let Ok(fs) = env
+                                    .get_field(&cfg, jni_str!("fontScale"), jni_sig!("F"))
+                                    .and_then(|v| v.f())
+                                {
+                                    if fs.is_finite() && fs > 0.25 {
+                                        metrics.font_scale = fs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    clear_if_exception(env);
+                }
+                if let Ok(win_val) = env.call_method(
+                    &activity,
+                    jni_str!("getWindow"),
+                    jni_sig!("()Landroid/view/Window;"),
+                    &[],
+                ) {
+                    if let Ok(window) = win_val.l() {
+                        if !window.is_null() {
+                            if let Ok(decor_val) = env.call_method(
+                                &window,
+                                jni_str!("getDecorView"),
+                                jni_sig!("()Landroid/view/View;"),
+                                &[],
+                            ) {
+                                if let Ok(decor) = decor_val.l() {
+                                    if !decor.is_null() {
+                                        let dw = env
+                                            .call_method(
+                                                &decor,
+                                                jni_str!("getWidth"),
+                                                jni_sig!("()I"),
+                                                &[],
+                                            )
+                                            .and_then(|v| v.i())
+                                            .unwrap_or(0);
+                                        let dh = env
+                                            .call_method(
+                                                &decor,
+                                                jni_str!("getHeight"),
+                                                jni_sig!("()I"),
+                                                &[],
+                                            )
+                                            .and_then(|v| v.i())
+                                            .unwrap_or(0);
+                                        if dw > 0 && dh > 0 {
+                                            metrics.window_w_px = dw as f32;
+                                            metrics.window_h_px = dh as f32;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            res
+        });
+        if metrics.surface_w_px <= 0.0 || metrics.surface_h_px <= 0.0 {
+            metrics.surface_w_px = metrics.window_w_px;
+            metrics.surface_h_px = metrics.window_h_px;
+        }
+        metrics
+    }
+
+    pub fn android_display_metrics() -> Option<AndroidDisplayMetrics> {
+        let app = get_android_app()?;
+        let surf_key = app
+            .native_window()
+            .map(|w| (w.width(), w.height()))
+            .unwrap_or((0, 0));
+        let cache = DISPLAY_METRICS_CACHE.get_or_init(|| {
+            Mutex::new((
+                Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now),
+                (0, 0),
+                AndroidDisplayMetrics {
+                    density: 0.0,
+                    font_scale: 1.0,
+                    window_w_px: 0.0,
+                    window_h_px: 0.0,
+                    surface_w_px: 0.0,
+                    surface_h_px: 0.0,
+                },
+            ))
+        });
+        let ttl = if is_insets_refresh_active() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        };
+        if let Ok(guard) = cache.lock() {
+            if guard.1 == surf_key && guard.0.elapsed() < ttl && guard.2.surface_w_px > 0.0 {
+                return Some(guard.2);
+            }
+        }
+        let queried = query_android_display_metrics(&app);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), surf_key, queried);
+        }
+        Some(queried)
+    }
+
+    pub fn android_target_pixels_per_point(user_zoom: f32) -> f32 {
+        android_display_metrics()
+            .map(|m| compute_android_target_ppp(m, user_zoom))
+            .unwrap_or_else(|| user_zoom.clamp(0.50, 2.00))
+    }
+
+    pub fn android_window_scale_y(ppp: f32) -> f32 {
+        let sy = android_display_metrics()
+            .map(|m| compute_android_window_scales(m).1)
+            .unwrap_or(1.0);
+        ppp.max(0.5) * sy
+    }
+
+    pub fn egui_rect_to_android_window_px(rect: egui::Rect, ppp: f32) -> (i32, i32, i32, i32) {
+        if let Some(m) = android_display_metrics() {
+            map_egui_rect_to_android_px(rect, ppp, m)
+        } else {
+            let p = ppp.max(0.5);
+            (
+                (rect.min.x * p).round().max(0.0) as i32,
+                (rect.min.y * p).round().max(0.0) as i32,
+                (rect.width() * p).round().max(1.0) as i32,
+                (rect.height() * p).round().max(1.0) as i32,
+            )
+        }
+    }
+
     /// Returns `(top_dp, bottom_dp)` safe-area padding so the Android status bar,
     /// camera cutout, and 3-button / gesture navigation bar never cover the app UI.
     pub fn safe_insets_dp(pixels_per_point: f32) -> (f32, f32) {
-        let ppp = pixels_per_point.max(1.0);
+        let ppp = pixels_per_point.max(0.75);
+        let sy = android_window_scale_y(ppp);
         let Some(app) = get_android_app() else {
             return (32.0, 48.0);
         };
@@ -1639,14 +1933,18 @@ mod imp {
             ))
         });
         if let Ok(guard) = cache.lock() {
-            if (guard.1 - ppp).abs() < 0.01 && guard.0.elapsed() < ttl {
+            if (guard.1 - sy).abs() < 0.01 && guard.0.elapsed() < ttl {
                 return guard.2;
             }
         }
 
-        let win_h_px = app.native_window().map(|w| w.height()).unwrap_or(0);
-        let max_bot_dp = if win_h_px > 0 {
-            ((win_h_px as f32 / ppp) * 0.75).clamp(420.0, 720.0)
+        let surf_h_px = app.native_window().map(|w| w.height()).unwrap_or(0);
+        let win_h_px = android_display_metrics()
+            .map(|m| m.window_h_px)
+            .filter(|h| *h > 0.0)
+            .unwrap_or(surf_h_px as f32);
+        let max_bot_dp = if win_h_px > 0.0 {
+            ((win_h_px / sy) * 0.75).clamp(320.0, 900.0)
         } else {
             520.0
         };
@@ -1654,18 +1952,18 @@ mod imp {
             query_real_window_insets_px(&app).filter(|(t, b)| *t > 0.0 || *b > 0.0)
         {
             (
-                (top_px / ppp).clamp(24.0, 80.0),
-                (bot_px / ppp).clamp(16.0, max_bot_dp),
+                (top_px / sy).clamp(12.0, 120.0),
+                (bot_px / sy).clamp(16.0, max_bot_dp),
             )
         } else {
             let rect = app.content_rect();
             let top_dp = if rect.top > 0 {
-                (rect.top as f32 / ppp).clamp(24.0, 72.0)
+                (rect.top as f32 / ppp).clamp(12.0, 120.0)
             } else {
                 32.0
             };
-            let bot_dp = if win_h_px > rect.bottom && rect.bottom > 0 {
-                ((win_h_px - rect.bottom) as f32 / ppp).clamp(16.0, 120.0)
+            let bot_dp = if surf_h_px > rect.bottom && rect.bottom > 0 {
+                ((surf_h_px - rect.bottom) as f32 / ppp).clamp(16.0, 120.0)
             } else {
                 48.0
             };
@@ -1673,7 +1971,7 @@ mod imp {
         };
 
         if let Ok(mut guard) = cache.lock() {
-            *guard = (Instant::now(), ppp, computed);
+            *guard = (Instant::now(), sy, computed);
         }
         computed
     }
@@ -3367,6 +3665,24 @@ mod imp {
     pub fn is_native_composer_window_focused() -> bool {
         false
     }
+    pub fn android_display_metrics() -> Option<super::AndroidDisplayMetrics> {
+        None
+    }
+    pub fn android_target_pixels_per_point(user_zoom: f32) -> f32 {
+        user_zoom.clamp(0.50, 2.00)
+    }
+    pub fn android_window_scale_y(ppp: f32) -> f32 {
+        ppp.max(1.0)
+    }
+    pub fn egui_rect_to_android_window_px(rect: egui::Rect, ppp: f32) -> (i32, i32, i32, i32) {
+        let p = ppp.max(1.0);
+        (
+            (rect.min.x * p).round().max(0.0) as i32,
+            (rect.min.y * p).round().max(0.0) as i32,
+            (rect.width() * p).round().max(1.0) as i32,
+            (rect.height() * p).round().max(1.0) as i32,
+        )
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -3507,25 +3823,35 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnActivi
 }
 
 #[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnConfigChanged<'local>(
+    _unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+) {
+    imp::invalidate_display_metrics_and_insets();
+}
+
+#[cfg(target_os = "android")]
 pub use imp::{init, is_activity_destroying, set_activity_waker};
 pub use imp::{
     android_audio_is_playing, android_audio_play, android_audio_stop, android_background_is_running,
-    android_biometric_available, android_cancel_biometric_unlock,
+    android_biometric_available, android_cancel_biometric_unlock, android_display_metrics,
     android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message,
     android_open_app_battery_settings, android_open_local_file, android_play_incoming_sound,
     android_play_send_sound, android_record_cancel, android_record_start, android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
-    android_request_notification_permission, android_updates_dir, android_webview_close_all,
-    android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
-    copy_to_clipboard, drain_android_notif_actions, drain_ime_events, ensure_keyboard_visible,
-    install_android_system_fonts, is_insets_refresh_active, is_native_composer_window_focused,
-    move_task_to_back, open_url, poll_android_incoming_share, read_from_clipboard,
-    register_egui_ctx, render_emoji_rgba, safe_insets_dp, set_android_background_enabled,
-    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_selection, sync_ime_text,
-    sync_native_composer, sync_soft_keyboard, sync_soft_keyboard_focus,
-    take_android_biometric_unlocked, take_ime_post_selection, take_ime_pre_selection,
-    take_native_composer_event, take_native_composer_send,
+    android_request_notification_permission, android_target_pixels_per_point, android_updates_dir,
+    android_webview_close_all, android_webview_is_running, android_webview_nav,
+    android_webview_sync, android_window_scale_y, copy_and_open_whatsapp, copy_to_clipboard,
+    drain_android_notif_actions, drain_ime_events, egui_rect_to_android_window_px,
+    ensure_keyboard_visible, install_android_system_fonts, is_insets_refresh_active,
+    is_native_composer_window_focused, move_task_to_back, open_url, poll_android_incoming_share,
+    read_from_clipboard, register_egui_ctx, render_emoji_rgba, safe_insets_dp,
+    set_android_background_enabled, start_pairing_keepalive, stop_pairing_keepalive,
+    sync_ime_selection, sync_ime_text, sync_native_composer, sync_soft_keyboard,
+    sync_soft_keyboard_focus, take_android_biometric_unlocked, take_ime_post_selection,
+    take_ime_pre_selection, take_native_composer_event, take_native_composer_send,
 };
 
 #[cfg(test)]
@@ -3666,5 +3992,52 @@ mod tests {
         let semi = egui::Color32::from_rgba_unmultiplied(0x80, 0x40, 0xC0, 0x80);
         let argb = super::color32_to_argb(semi) as u32;
         assert_eq!((argb >> 24) & 0xFF, 0x80);
+    }
+
+    #[test]
+    fn poco_f8_ultra_display_scaling_handles_broken_and_hyperos_ratios() {
+        let std_poco = super::AndroidDisplayMetrics {
+            density: 3.0,
+            font_scale: 1.0,
+            window_w_px: 1200.0,
+            window_h_px: 2608.0,
+            surface_w_px: 1200.0,
+            surface_h_px: 2608.0,
+        };
+        assert!((super::compute_android_target_ppp(std_poco, 1.0) - 3.0).abs() < 0.01);
+
+        // Broken 1.0 density reported by NDK on 1200x2608 falls back to 3.0 (400dp wide)
+        let broken_density = super::AndroidDisplayMetrics {
+            density: 1.0,
+            ..std_poco
+        };
+        assert!((super::compute_android_target_ppp(broken_density, 1.0) - 3.0).abs() < 0.01);
+
+        // Oversized Xiaomi DPI bucket (3.5x on 1200px) caps so logical width >= 360dp
+        let oversized_dpi = super::AndroidDisplayMetrics {
+            density: 3.5,
+            ..std_poco
+        };
+        let capped_ppp = super::compute_android_target_ppp(oversized_dpi, 1.0);
+        assert!(1200.0 / capped_ppp >= 359.9);
+
+        // HyperOS downscaled GL surface (900x1956) inside 1200x2608 window:
+        // logical width stays 400dp (900 / 2.25) AND overlay rect maps back to full 1200x2608 window px
+        let downscaled_surface = super::AndroidDisplayMetrics {
+            density: 3.0,
+            font_scale: 1.0,
+            window_w_px: 1200.0,
+            window_h_px: 2608.0,
+            surface_w_px: 900.0,
+            surface_h_px: 1956.0,
+        };
+        let ppp = super::compute_android_target_ppp(downscaled_surface, 1.0);
+        assert!((ppp - 2.25).abs() < 0.01);
+        let mapped = super::map_egui_rect_to_android_px(
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 100.0)),
+            ppp,
+            downscaled_surface,
+        );
+        assert_eq!(mapped, (0, 0, 1200, 300));
     }
 }

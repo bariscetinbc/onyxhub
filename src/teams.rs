@@ -793,11 +793,10 @@ pub fn sync_embedded(
                 self.hide_all();
                 return;
             };
-            let ppp = ctx.pixels_per_point().max(1.0);
-            let x = (egui_rect.min.x * ppp).round().max(0.0) as i32;
-            let y = (egui_rect.min.y * ppp).round().max(0.0) as i32;
-            let w = (egui_rect.width() * ppp).round().max(1.0) as i32;
-            let h = (egui_rect.height() * ppp).round().max(1.0) as i32;
+            let (x, y, w, h) = crate::android_bridge::egui_rect_to_android_window_px(
+                egui_rect,
+                ctx.pixels_per_point(),
+            );
             crate::android_bridge::android_webview_sync(Some((
                 account_id,
                 normalize_teams_url(&raw_url),

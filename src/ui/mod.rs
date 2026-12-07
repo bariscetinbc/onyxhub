@@ -142,11 +142,25 @@ impl eframe::App for ObsidianApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        // Apply UI zoom factor ONLY when changed (avoids per-frame style churn)
-        let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.70, 1.50);
-        if (zoom - self.last_applied_zoom).abs() > 0.001 {
-            self.last_applied_zoom = zoom;
-            ctx.set_zoom_factor(zoom);
+        // Apply Display Scale / UI zoom factor cleanly.
+        // On Android, derive the base pixel scale from live DisplayMetrics + surface size so
+        // winit NDK density quirks or HyperOS compatibility scaling never make UI tiny or huge.
+        #[cfg(target_os = "android")]
+        {
+            let user_zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.50, 2.00);
+            let target_ppp = crate::android_bridge::android_target_pixels_per_point(user_zoom);
+            if (target_ppp - ctx.pixels_per_point()).abs() > 0.01 {
+                ctx.set_pixels_per_point(target_ppp);
+                self.last_applied_zoom = user_zoom;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.50, 2.00);
+            if (zoom - self.last_applied_zoom).abs() > 0.001 {
+                self.last_applied_zoom = zoom;
+                ctx.set_zoom_factor(zoom);
+            }
         }
 
         // Handle ZapZap & messaging keyboard shortcuts + Android edge-swipe back
@@ -646,15 +660,18 @@ impl eframe::App for ObsidianApp {
                     self.native_composer_acked =
                         Some((layout.chat_id, expected_edit_seq, final_draft.clone()));
                 }
-                let ppp = ctx.pixels_per_point().max(1.0);
+                let ppp = ctx.pixels_per_point();
+                let (x, y, w, h) =
+                    crate::android_bridge::egui_rect_to_android_window_px(layout.rect, ppp);
+                let sy = crate::android_bridge::android_window_scale_y(ppp);
                 let spec = crate::android_bridge::NativeComposerSpec {
                     chat_id: layout.chat_id,
-                    x: (layout.rect.min.x * ppp).round().max(0.0) as i32,
-                    y: (layout.rect.min.y * ppp).round().max(0.0) as i32,
-                    w: (layout.rect.width() * ppp).round().max(1.0) as i32,
-                    h: (layout.rect.height() * ppp).round().max(1.0) as i32,
+                    x,
+                    y,
+                    w,
+                    h,
                     hint: layout.hint,
-                    font_size_px: layout.font_size_dp * ppp,
+                    font_size_px: layout.font_size_dp * sy,
                     text_argb: layout.text_argb,
                     hint_argb: layout.hint_argb,
                     accent_argb: layout.accent_argb,
@@ -1020,7 +1037,7 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool)
                     lb.zoom = new_zoom;
                 }
             } else {
-                app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(150);
+                app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(200);
                 app.dirty = true;
             }
         }
@@ -1039,7 +1056,7 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool)
                     }
                 }
             } else {
-                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(1).max(70);
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(1).max(50);
                 app.dirty = true;
             }
         }

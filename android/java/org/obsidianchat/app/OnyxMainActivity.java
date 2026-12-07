@@ -3,6 +3,7 @@ package org.obsidianchat.app;
 import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Bundle;
 
 public final class OnyxMainActivity extends NativeActivity {
@@ -15,6 +16,7 @@ public final class OnyxMainActivity extends NativeActivity {
 
     private static native boolean nativeOnBackPressed();
     private static native void nativeOnActivityDestroy();
+    private static native void nativeOnConfigChanged();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,6 +48,16 @@ public final class OnyxMainActivity extends NativeActivity {
         super.onNewIntent(intent);
         if (intent != null) {
             setIntent(intent);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        try {
+            System.loadLibrary("obsidian_chat");
+            nativeOnConfigChanged();
+        } catch (Throwable ignored) {
         }
     }
 
