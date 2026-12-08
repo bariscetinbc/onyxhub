@@ -1831,6 +1831,47 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 }
             });
         }
+        let mut hide_online = app.settings.hide_my_online_status;
+        toggle_row(
+            ui,
+            palette,
+            "Hide my Online & Last Seen status",
+            "Stops OnyxHub from announcing when you come online while still letting you view other people's Last Seen and Online status.",
+            &mut hide_online,
+            &mut app.dirty,
+        );
+        if hide_online != app.settings.hide_my_online_status {
+            app.set_hide_my_online_status(hide_online);
+        }
+        let prev_keep_last_seen = app.settings.keep_seeing_others_last_seen;
+        toggle_row(
+            ui,
+            palette,
+            "Always see others' Last Seen & Online",
+            "Keeps WhatsApp sharing Contacts last-seen updates with your account so other people's Last Seen stays visible to you.",
+            &mut app.settings.keep_seeing_others_last_seen,
+            &mut app.dirty,
+        );
+        if !prev_keep_last_seen && app.settings.keep_seeing_others_last_seen {
+            app.ensure_server_last_seen_for_connected_accounts();
+        }
+        let last_seen_disabled_any = app
+            .accounts
+            .iter()
+            .any(|a| app.link_status(a.id).is_connected() && app.server_last_seen.get(&a.id) == Some(&false));
+        if last_seen_disabled_any {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("WhatsApp server Last Seen is currently set to Nobody on this account, so other people's Last Seen won't be delivered yet.")
+                        .size(11.5)
+                        .color(palette.warning),
+                );
+                if ui.button("Enable seeing others' last seen").clicked() {
+                    app.ensure_server_last_seen_for_connected_accounts();
+                }
+            });
+        }
         toggle_row(
             ui,
             palette,

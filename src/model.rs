@@ -216,6 +216,10 @@ pub struct AppSettings {
     pub send_read_receipts: bool,
     #[serde(default = "default_true")]
     pub keep_receiving_read_receipts: bool,
+    #[serde(default)]
+    pub hide_my_online_status: bool,
+    #[serde(default = "default_true")]
+    pub keep_seeing_others_last_seen: bool,
 
     // Composer Quick Replies & Custom Chat Folders
     pub quick_replies: Vec<QuickReplySnippet>,
@@ -324,6 +328,8 @@ impl Default for AppSettings {
             privacy_blur: false,
             send_read_receipts: true,
             keep_receiving_read_receipts: true,
+            hide_my_online_status: false,
+            keep_seeing_others_last_seen: true,
 
             quick_replies: default_quick_replies(),
             custom_folders: Vec::new(),

@@ -21,7 +21,7 @@ use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::{
     AppStateResyncMode, GroupCreateOptions, GroupDescription, GroupParticipantOptions,
-    GroupSubject, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
+    GroupSubject, PresencePolicy, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
     ProfilePictureType, StatusSendOptions, UploadOptions, WAPatchName,
 };
 
@@ -419,6 +419,10 @@ pub enum LiveEvent {
         account_id: u64,
         enabled: bool,
     },
+    ServerLastSeenState {
+        account_id: u64,
+        enabled: bool,
+    },
     Log {
         level: &'static str,
         message: String,
@@ -524,6 +528,14 @@ pub enum LiveCommand {
         account_id: u64,
     },
     SyncServerReadReceipts {
+        account_id: u64,
+        ensure_enabled: bool,
+    },
+    SetPresenceMode {
+        account_id: u64,
+        hide_online: bool,
+    },
+    SyncServerLastSeen {
         account_id: u64,
         ensure_enabled: bool,
     },
@@ -821,7 +833,22 @@ pub fn is_ui_backgrounded() -> bool {
     epoch_millis_now().saturating_sub(UI_LAST_TICK_MS.load(Ordering::Acquire)) > 9500
 }
 
+static HIDE_MY_ONLINE_STATUS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hide_my_online_status(hide: bool) {
+    HIDE_MY_ONLINE_STATUS.store(hide, Ordering::Release);
+}
+
+pub(crate) fn current_presence_policy() -> PresencePolicy {
+    if HIDE_MY_ONLINE_STATUS.load(Ordering::Acquire) {
+        PresencePolicy::Manual
+    } else {
+        PresencePolicy::Automatic
+    }
+}
+
 pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
+    set_hide_my_online_status(settings.hide_my_online_status);
     let mut chat_ids_by_jid = HashMap::new();
     let mut muted_chat_jids = HashSet::new();
     let mut chat_names_by_jid = HashMap::new();
@@ -1849,6 +1876,18 @@ impl LiveManager {
                                                     enabled,
                                                 },
                                             );
+                                            let last_seen_enabled = !matches!(
+                                                priv_settings.get_value(&PrivacyCategory::Last),
+                                                Some(PrivacyValue::None)
+                                            );
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::ServerLastSeenState {
+                                                    account_id,
+                                                    enabled: last_seen_enabled,
+                                                },
+                                            );
                                         }
                                     });
                                 }
@@ -1896,6 +1935,78 @@ impl LiveManager {
                                                 &tx,
                                                 &wk,
                                                 LiveEvent::ServerReadReceiptsState {
+                                                    account_id,
+                                                    enabled,
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SetPresenceMode {
+                                account_id,
+                                hide_online,
+                            } => {
+                                set_hide_my_online_status(hide_online);
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    client.set_presence_policy(if hide_online {
+                                        PresencePolicy::Manual
+                                    } else {
+                                        PresencePolicy::Automatic
+                                    });
+                                    tokio::spawn(async move {
+                                        if hide_online {
+                                            let _ = client.presence().set_unavailable().await;
+                                        } else {
+                                            let _ = client.presence().set_available().await;
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SyncServerLastSeen {
+                                account_id,
+                                ensure_enabled,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        use whatsapp_rust::wacore::iq::privacy::{
+                                            PrivacyCategory, PrivacyValue,
+                                        };
+                                        if let Ok(settings) =
+                                            client.fetch_privacy_settings().await
+                                        {
+                                            let mut enabled = !matches!(
+                                                settings.get_value(&PrivacyCategory::Last),
+                                                Some(PrivacyValue::None)
+                                            );
+                                            if !enabled && ensure_enabled {
+                                                if client
+                                                    .set_privacy_setting(
+                                                        PrivacyCategory::Last,
+                                                        PrivacyValue::Contacts,
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    enabled = true;
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::Log {
+                                                            level: "INFO",
+                                                            message: "Enabled WhatsApp server last-seen sharing for Contacts so others' last seen reaches OnyxHub.".to_owned(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::ServerLastSeenState {
                                                     account_id,
                                                     enabled,
                                                 },
@@ -3425,6 +3536,7 @@ async fn start_or_relink_session(
             };
             let bot_res = Bot::builder()
                 .with_backend(store)
+                .with_presence_policy(current_presence_policy())
                 .with_device_props(
                     DevicePropsOverride::new()
                         .with_os(zapfast_device_name())
@@ -4226,7 +4338,7 @@ impl EventHandler for BridgeEventHandler {
                             } else if dt == "Yesterday" {
                                 format!("last seen yesterday at {tm}")
                             } else {
-                                format!("last seen {dt}")
+                                format!("last seen {dt} at {tm}")
                             }
                         } else {
                             "offline".to_owned()
@@ -4239,7 +4351,7 @@ impl EventHandler for BridgeEventHandler {
                     &self.waker,
                     LiveEvent::PresenceUpdate {
                         account_id: self.account_id,
-                        jid: p.from.to_string(),
+                        jid: p.from.to_non_ad().to_string(),
                         presence_text,
                     },
                 );
@@ -6189,5 +6301,15 @@ mod bg_sync_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn presence_policy_toggles_between_automatic_and_manual_for_stealth_status() {
+        set_hide_my_online_status(false);
+        assert_eq!(current_presence_policy(), PresencePolicy::Automatic);
+        set_hide_my_online_status(true);
+        assert_eq!(current_presence_policy(), PresencePolicy::Manual);
+        set_hide_my_online_status(false);
+        assert_eq!(current_presence_policy(), PresencePolicy::Automatic);
     }
 }

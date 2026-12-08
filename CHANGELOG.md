@@ -2,6 +2,14 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.2.0
+
+### Stealth Online & Last Seen Privacy Controls
+- **Hide Online & Last Seen Status**: Added **Hide my Online & Last Seen status** and **Always see others' Last Seen & Online** toggles in Privacy Settings. When enabled, OnyxHub uses WhatsApp's manual presence policy and stays unavailable instead of broadcasting when you come online, while still receiving and displaying other contacts' Last Seen and Online status (with a one-click server setting fix if WhatsApp Last Seen is set to Nobody).
+- **Improved Last Seen Formatting**: Normalized presence contact identifiers across linked devices and included exact timestamps for older Last Seen dates.
+
+---
+
 ## v3.1.1
 
 ### Android Microsoft Teams Post-Login Fix & Unified Inbox Improvements

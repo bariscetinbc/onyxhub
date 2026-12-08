@@ -378,6 +378,8 @@ pub struct ObsidianApp {
     pub requested_group_names: HashSet<(u64, String)>,
     pub server_read_receipts: HashMap<u64, bool>,
     pub server_read_receipt_sync_sent: HashSet<u64>,
+    pub server_last_seen: HashMap<u64, bool>,
+    pub server_last_seen_sync_sent: HashSet<u64>,
     pub composer_long_press: Option<(Instant, egui::Pos2)>,
     pub composer_action_bar_open: bool,
     pub desired_native_composer: Option<DesiredNativeComposer>,
@@ -798,6 +800,8 @@ impl ObsidianApp {
             requested_group_names: HashSet::new(),
             server_read_receipts: HashMap::new(),
             server_read_receipt_sync_sent: HashSet::new(),
+            server_last_seen: HashMap::new(),
+            server_last_seen_sync_sent: HashSet::new(),
             composer_long_press: None,
             composer_action_bar_open: false,
             desired_native_composer: None,
@@ -2483,6 +2487,24 @@ impl ObsidianApp {
                     {
                         if let Some(live) = &self.live {
                             live.send(LiveCommand::SyncServerReadReceipts {
+                                account_id,
+                                ensure_enabled: true,
+                            });
+                        }
+                    }
+                }
+                LiveEvent::ServerLastSeenState {
+                    account_id,
+                    enabled,
+                } => {
+                    self.server_last_seen.insert(account_id, enabled);
+                    if !enabled
+                        && self.settings.hide_my_online_status
+                        && self.settings.keep_seeing_others_last_seen
+                        && self.server_last_seen_sync_sent.insert(account_id)
+                    {
+                        if let Some(live) = &self.live {
+                            live.send(LiveCommand::SyncServerLastSeen {
                                 account_id,
                                 ensure_enabled: true,
                             });
@@ -6368,6 +6390,53 @@ impl ObsidianApp {
         if let Some(live) = &self.live {
             for account_id in connected_ids {
                 live.send(LiveCommand::SyncServerReadReceipts {
+                    account_id,
+                    ensure_enabled: true,
+                });
+            }
+        }
+    }
+
+    pub fn set_hide_my_online_status(&mut self, hide: bool) {
+        self.settings.hide_my_online_status = hide;
+        self.dirty = true;
+        crate::live::set_hide_my_online_status(hide);
+        let wa_ids: Vec<u64> = self
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && !a.provider.is_web_app())
+            .map(|a| a.id)
+            .collect();
+        if let Some(live) = &self.live {
+            for account_id in wa_ids {
+                live.send(LiveCommand::SetPresenceMode {
+                    account_id,
+                    hide_online: hide,
+                });
+            }
+        }
+        if hide && self.settings.keep_seeing_others_last_seen {
+            self.ensure_server_last_seen_for_connected_accounts();
+        }
+        let msg = if hide {
+            "OnyxHub will stay offline without broadcasting your online presence while still showing others' last seen."
+        } else {
+            "Online status sharing restored when OnyxHub connects."
+        };
+        self.push_toast("Online Status Updated", msg, "Privacy");
+    }
+
+    pub fn ensure_server_last_seen_for_connected_accounts(&mut self) {
+        let connected_ids: Vec<u64> = self
+            .accounts
+            .iter()
+            .filter(|a| self.link_status(a.id).is_connected())
+            .map(|a| a.id)
+            .collect();
+        if let Some(live) = &self.live {
+            for account_id in connected_ids {
+                self.server_last_seen_sync_sent.insert(account_id);
+                live.send(LiveCommand::SyncServerLastSeen {
                     account_id,
                     ensure_enabled: true,
                 });
@@ -10961,5 +11030,23 @@ mod perf_tests {
             pick_unified_focus_account(&[teams, wa1, wa2], &statuses),
             Some((1, Some(11)))
         );
+    }
+
+    #[test]
+    fn stealth_presence_settings_deserialize_safely_from_legacy_json() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.hide_my_online_status);
+        assert!(defaults.keep_seeing_others_last_seen);
+
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy JSON deserialize");
+        assert!(!legacy.hide_my_online_status);
+        assert!(legacy.keep_seeing_others_last_seen);
+
+        let custom: AppSettings = serde_json::from_str(
+            r#"{"hide_my_online_status": true, "keep_seeing_others_last_seen": true}"#,
+        )
+        .expect("custom stealth presence deserialize");
+        assert!(custom.hide_my_online_status);
+        assert!(custom.keep_seeing_others_last_seen);
     }
 }
