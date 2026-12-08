@@ -2,6 +2,16 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.2.5
+
+### Full Contacts & History Sync, Instant Image Loading, Desktop Unified Inbox & Beeper Favorites
+- **Automatic Photo & Sticker Loading**: Images and stickers now download automatically in the background when opening or scrolling chats, recover expired CDN links automatically via WhatsApp media re-upload requests, validate decoded images cleanly, and let you tap/click any placeholder photo card to load it immediately.
+- **Entire Phone Contact List & Full Message History**: Added full WhatsApp phonebook sync (`CriticalUnblockLow` snapshot with automatic retry), a searchable **Contacts & New Chat** directory (`Ctrl+M` / compose button) with **Sync from Phone**, and inline **Phone Contacts** search results on desktop and mobile. Removed the 80-message-per-chat truncation limit, requested full multi-year history sync on link, and added automatic background + scroll-to-top backward history loading for both DMs and groups.
+- **Desktop Unified Inbox & Beeper-Style Favorites**: Added an integrated **All / Personal / Work / Teams** account switcher bar in the desktop chat sidebar, a persistent **ALL** button in the left rail, automatic startup focus into active WhatsApp conversations, unified multi-account syncing, one-click star buttons on desktop chat rows and conversation headers, a quick **+ Add** Favorites picker, and drag-and-drop reordering across Favorite tiles.
+- **Reliability & Bug Fixes**: Added a retry cooldown for failed on-demand history requests so scrolling doesn't spam requests, prevented non-functional history buttons on empty chats, synced all connected accounts from mobile and the Contacts dialog when Unified Inbox is active, and cleaned up redundant UI branches.
+
+---
+
 ## v3.2.0
 
 ### Stealth Online & Last Seen Privacy Controls

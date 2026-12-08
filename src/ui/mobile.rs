@@ -452,6 +452,35 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
                                     ui.close();
                                 }
+                                if ui.button("Contacts Directory").clicked() {
+                                    app.phone_dialog_tab = 0;
+                                    app.phone_dialog.open = true;
+                                    ui.close();
+                                }
+                                if ui.button("Sync Contacts & Full History").clicked() {
+                                    if let Some(fid) = app.mobile_inbox_account {
+                                        app.start_full_phone_sync(fid, true);
+                                    } else {
+                                        let ids: Vec<u64> = app
+                                            .accounts
+                                            .iter()
+                                            .filter(|a| {
+                                                a.enabled
+                                                    && !a.provider.is_web_app()
+                                                    && app.link_status(a.id).is_connected()
+                                            })
+                                            .map(|a| a.id)
+                                            .collect();
+                                        if ids.is_empty() {
+                                            app.start_full_phone_sync(app.active_account_id, true);
+                                        } else {
+                                            for (idx, id) in ids.into_iter().enumerate() {
+                                                app.start_full_phone_sync(id, idx == 0);
+                                            }
+                                        }
+                                    }
+                                    ui.close();
+                                }
                                 if ui.button("Global Search").clicked() {
                                     app.quick_switcher_open = true;
                                     app.quick_switcher_query.clear();
@@ -996,6 +1025,23 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
             let mut jump_mobile_msg: Option<(u64, u64, u64)> = None;
+            let mut picked_mobile_contact: Option<(u64, String, String)> = None;
+            let mobile_contact_hits: Vec<crate::app::SyncedContactEntry> =
+                if query.chars().count() >= 2 {
+                    let excluded: std::collections::HashSet<(u64, u64)> = rows
+                        .iter()
+                        .flat_map(|r| r.merged_targets.iter().copied())
+                        .collect();
+                    crate::app::search_synced_contacts(
+                        &app.accounts,
+                        app.mobile_inbox_account,
+                        &query,
+                        &excluded,
+                        12,
+                    )
+                } else {
+                    Vec::new()
+                };
 
             if app.mobile_inbox_account.is_none() && query.is_empty() {
                 let mob_webapps: Vec<(u64, String, Color32, usize)> = app
@@ -1423,7 +1469,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
                         });
                     });
-            } else if rows.is_empty() && mobile_msg_hits.is_empty() {
+            } else if rows.is_empty() && mobile_contact_hits.is_empty() && mobile_msg_hits.is_empty() {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
@@ -1466,10 +1512,12 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     let allow_row_gestures = !modal_blocking && !egui::Popup::is_any_open(ui.ctx());
                     let mobile_scroll_animated =
                         !cfg!(target_os = "android") && !app.settings.reduce_motion;
+                    let has_extra_mob_hits =
+                        !mobile_contact_hits.is_empty() || !mobile_msg_hits.is_empty();
                     ScrollArea::vertical()
                         .id_salt("mobile-unified-inbox-list")
-                        .auto_shrink([false, !mobile_msg_hits.is_empty()])
-                        .max_height(if mobile_msg_hits.is_empty() {
+                        .auto_shrink([false, has_extra_mob_hits])
+                        .max_height(if !has_extra_mob_hits {
                             ui.available_height().max(140.0)
                         } else {
                             (ui.available_height() * 0.54).max(120.0)
@@ -1989,7 +2037,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         app.mobile_chat_sheet = Some(target);
                     }
                 }
-                if !mobile_msg_hits.is_empty() {
+                if !mobile_contact_hits.is_empty() || !mobile_msg_hits.is_empty() {
                     ui.add_space(4.0);
                     ui.separator();
                     ScrollArea::vertical()
@@ -1999,58 +2047,117 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             Frame::new()
                                 .inner_margin(Margin::symmetric(14, 8))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Matching Messages ({})",
-                                            mobile_msg_hits.len()
-                                        ))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(palette.accent),
-                                    );
-                                    ui.add_space(6.0);
-                                    for (aid, cid, mid, cname, aname, ts, snip) in &mobile_msg_hits {
-                                        let card = Frame::new()
-                                            .fill(palette.panel)
-                                            .stroke(Stroke::new(1.0, palette.outline))
-                                            .corner_radius(CornerRadius::same(10))
-                                            .inner_margin(Margin::symmetric(12, 8))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(cname)
-                                                            .size(13.0)
-                                                            .strong()
-                                                            .color(palette.text),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{aname} · {ts}"
-                                                                ))
-                                                                .size(10.5)
-                                                                .color(palette.accent),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                ui.label(
-                                                    RichText::new(snip)
-                                                        .size(12.0)
-                                                        .color(palette.secondary),
-                                                );
-                                            })
-                                            .response
-                                            .interact(Sense::click());
-                                        if card.clicked() {
-                                            jump_mobile_msg = Some((*aid, *cid, *mid));
+                                    if !mobile_contact_hits.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Phone Contacts ({})",
+                                                mobile_contact_hits.len()
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette.accent),
+                                        );
+                                        ui.add_space(6.0);
+                                        for c in &mobile_contact_hits {
+                                            let card = Frame::new()
+                                                .fill(palette.panel)
+                                                .stroke(Stroke::new(1.0, palette.outline))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&c.name)
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(&c.phone)
+                                                                        .size(10.5)
+                                                                        .color(palette.dim),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if card.clicked() {
+                                                picked_mobile_contact = Some((
+                                                    c.account_id,
+                                                    c.jid.clone(),
+                                                    c.name.clone(),
+                                                ));
+                                            }
+                                            ui.add_space(4.0);
                                         }
-                                        ui.add_space(4.0);
+                                        if !mobile_msg_hits.is_empty() {
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                    if !mobile_msg_hits.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Matching Messages ({})",
+                                                mobile_msg_hits.len()
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette.accent),
+                                        );
+                                        ui.add_space(6.0);
+                                        for (aid, cid, mid, cname, aname, ts, snip) in
+                                            &mobile_msg_hits
+                                        {
+                                            let card = Frame::new()
+                                                .fill(palette.panel)
+                                                .stroke(Stroke::new(1.0, palette.outline))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(cname)
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{aname} · {ts}"
+                                                                    ))
+                                                                    .size(10.5)
+                                                                    .color(palette.accent),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(snip)
+                                                            .size(12.0)
+                                                            .color(palette.secondary),
+                                                    );
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if card.clicked() {
+                                                jump_mobile_msg = Some((*aid, *cid, *mid));
+                                            }
+                                            ui.add_space(4.0);
+                                        }
                                     }
                                 });
                         });
@@ -2058,6 +2165,12 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             for path in missing_avatars {
                 let _ = app.avatar_texture(ui.ctx(), &path);
+            }
+
+            if let Some((aid, jid, cname)) = picked_mobile_contact {
+                app.open_or_start_chat_with_contact(aid, &jid, &cname);
+                app.chat_search.clear();
+                app.mobile_search_open = false;
             }
 
             if let Some((aid, cid, mid)) = jump_mobile_msg {
@@ -2561,7 +2674,8 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     Icon::Compose,
                     palette.on_accent,
                 );
-                if resp.on_hover_text("Start new chat").clicked() {
+                if resp.on_hover_text("Contacts & New Chat").clicked() {
+                    app.phone_dialog_tab = 0;
                     app.phone_dialog.open = true;
                 }
             });

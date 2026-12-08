@@ -79,8 +79,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .collect();
 
                 let total_accounts = accounts_snapshot.len();
-                let show_unified_btn = app.settings.unified_chat
-                    || accounts_snapshot.iter().filter(|a| a.enabled).count() > 1;
+                let show_unified_btn = !accounts_snapshot.is_empty();
                 if show_unified_btn {
                     let active_is_webapp = app
                         .active_account()
@@ -553,7 +552,14 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let chats_lit =
                     app.view == MainView::Chats && app.chat_filter != ChatFilter::Starred;
                 if icon_button(ui, palette, Icon::Chats, 36.0, chats_lit, "Chats").clicked() {
-                    app.set_view(MainView::Chats);
+                    let active_is_webapp = app
+                        .active_account()
+                        .is_some_and(|a| a.provider.is_web_app());
+                    if app.settings.unified_chat || active_is_webapp {
+                        app.open_unified_inbox();
+                    } else {
+                        app.set_view(MainView::Chats);
+                    }
                     if app.chat_filter == ChatFilter::Starred {
                         app.chat_filter = ChatFilter::All;
                     }

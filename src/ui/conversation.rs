@@ -16,6 +16,15 @@ type DocDownloadAction = (
     Option<String>,
     String,
     u64,
+    bool,
+    Option<String>,
+);
+
+type InlineMediaLoadAction = (
+    String,
+    crate::model::MediaDownloadSpec,
+    bool,
+    Option<String>,
 );
 
 type SharedFileRow = (
@@ -26,6 +35,8 @@ type SharedFileRow = (
     String,
     u64,
     String,
+    bool,
+    Option<String>,
 );
 
 pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
@@ -486,6 +497,40 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .clicked()
                         {
                             app.toggle_split_pane();
+                        }
+
+                        {
+                            let (star_r, star_resp) =
+                                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                            let fav_gold = Color32::from_rgb(0xf5, 0xb8, 0x3d);
+                            if chat_meta.favorite || star_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    star_r,
+                                    CornerRadius::same(7),
+                                    if chat_meta.favorite {
+                                        Color32::from_rgba_unmultiplied(0xf5, 0xb8, 0x3d, 28)
+                                    } else {
+                                        palette.surface_hover
+                                    },
+                                );
+                            }
+                            let star_col = if chat_meta.favorite || star_resp.hovered() {
+                                fav_gold
+                            } else {
+                                palette.secondary
+                            };
+                            paint_icon(ui.painter(), star_r.shrink(7.0), Icon::Star, star_col);
+                            if star_resp
+                                .on_hover_text(if chat_meta.favorite {
+                                    "Remove from Favorites"
+                                } else {
+                                    "Add to Favorites"
+                                })
+                                .clicked()
+                            {
+                                let aid = app.active_account_id;
+                                app.toggle_chat_favorite(aid, chat_id);
+                            }
                         }
 
                         if icon_button(
@@ -3059,6 +3104,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 || egui::Popup::is_any_open(ui.ctx());
             let allow_bubble_swipe = is_mobile && !overlay_blocking;
             let mut action_download: Option<DocDownloadAction> = None;
+            let mut action_load_inline_media: Option<InlineMediaLoadAction> = None;
             let mut action_open_lightbox: Option<u64> = None;
             let mut action_reply: Option<QuotedReply> = None;
             let mut action_react: Option<(u64, String)> = None;
@@ -3081,6 +3127,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut action_transcribe: Option<(u64, std::path::PathBuf)> = None;
             let mut action_open_emoji_react: Option<u64> = None;
             let mut action_open_mobile_sheet: Option<u64> = None;
+            let mut action_fetch_history: Option<(bool, bool)> = None;
             let multi_select = app.multi_select_mode;
             let selected_ids = app.selected_msg_ids.clone();
             let pinned_msg_id = app
@@ -3168,6 +3215,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 });
 
             let mut missing_media_paths: Vec<String> = Vec::new();
+            let mut missing_remote_media: Vec<InlineMediaLoadAction> = Vec::new();
             let mut missing_preview_urls: Vec<String> = Vec::new();
             let active_account_id = app.active_account_id;
             let outer_avail_w = ui.available_width();
@@ -3199,6 +3247,13 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 None
             };
             let force_scroll_bottom = app.force_scroll_to_bottom_chat == Some(chat_id);
+            let hist_state_opt = chat_meta
+                .wa_jid
+                .as_ref()
+                .and_then(|j| app.history_fetch_meta.get(&(active_account_id, j.clone())));
+            let hist_inflight = hist_state_opt.is_some_and(|s| s.inflight_since.is_some());
+            let hist_exhausted = hist_state_opt.is_some_and(|s| s.exhausted);
+            let is_live_connected = app.link_status(active_account_id).is_connected();
             let conv_scroll_animated = !cfg!(target_os = "android") && !app.settings.reduce_motion;
             let scroll_out = ScrollArea::vertical()
                 .id_salt(("conv-scroll", chat_id))
@@ -3227,6 +3282,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .map(|c| c.messages.as_slice())
                             {
                                 let media_textures = &app.media_textures;
+                                let media_auto_inflight = &app.media_auto_inflight;
+                                let img_inflight = &app.img_inflight;
                                 let link_previews = &app.link_previews;
                                 let filtered_indices: Option<Vec<usize>> =
                                     if conv_search_active && conv_filter_only {
@@ -3250,6 +3307,85 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                                 let vis_len =
                                     filtered_indices.as_ref().map_or(messages.len(), Vec::len);
+                                let has_history_anchor = messages
+                                    .iter()
+                                    .any(|m| m.wa_id.as_deref().is_some_and(|id| !id.is_empty()));
+                                if !conv_search_active
+                                    && has_history_anchor
+                                    && chat_meta.wa_jid.is_some()
+                                    && is_live_connected
+                                {
+                                    ui.vertical_centered(|ui| {
+                                        if hist_inflight {
+                                            ui.label(
+                                                RichText::new("Loading older messages from phone…")
+                                                    .size(11.0)
+                                                    .color(palette.accent),
+                                            );
+                                        } else if !hist_exhausted {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Load older messages")
+                                                                .size(11.0)
+                                                                .color(palette.accent),
+                                                        )
+                                                        .fill(palette.surface)
+                                                        .stroke(Stroke::new(1.0, palette.outline))
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action_fetch_history = Some((false, true));
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Load all history")
+                                                                .size(11.0)
+                                                                .color(palette.secondary),
+                                                        )
+                                                        .fill(palette.surface)
+                                                        .stroke(Stroke::new(1.0, palette.outline))
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action_fetch_history = Some((true, true));
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new("Beginning of synced history")
+                                                        .size(10.5)
+                                                        .color(palette.dim),
+                                                );
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("Check phone again")
+                                                            .size(10.5)
+                                                            .color(palette.accent),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action_fetch_history = Some((true, true));
+                                                }
+                                            });
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    if viewport.min.y <= 40.0
+                                        && vis_len >= 5
+                                        && !force_scroll_bottom
+                                        && !hist_inflight
+                                        && !hist_exhausted
+                                        && action_fetch_history.is_none()
+                                    {
+                                        action_fetch_history = Some((false, false));
+                                    }
+                                }
                                 let mut pending_skip_h = 0.0_f32;
 
                                 for pos in 0..vis_len {
@@ -3420,18 +3556,59 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         }
                                     }
 
+                                    let mut queued_decode_now = false;
+                                    let mut path_decode_failed = false;
                                     let media_tex = (msg.voice_note.is_none()
                                         && msg.attachment.is_none())
                                     .then_some(msg.media_path.as_deref())
                                     .flatten()
                                     .and_then(|p| match media_textures.get(p) {
                                         Some(Some(tex)) => Some(tex),
-                                        Some(None) => None,
+                                        Some(None) => {
+                                            path_decode_failed = true;
+                                            None
+                                        }
                                         None => {
+                                            queued_decode_now = true;
                                             missing_media_paths.push(p.to_owned());
                                             None
                                         }
                                     });
+                                    let path_is_thumb = msg
+                                        .media_path
+                                        .as_deref()
+                                        .is_some_and(|p| p.contains("_thumb_"));
+                                    if msg.voice_note.is_none() && msg.attachment.is_none() {
+                                        if let (Some(wid), Some(spec)) =
+                                            (msg.wa_id.as_deref(), msg.media_spec.as_ref())
+                                        {
+                                            if !wid.is_empty()
+                                                && matches!(
+                                                    spec.kind,
+                                                    crate::model::MediaKind::Image
+                                                        | crate::model::MediaKind::Sticker
+                                                )
+                                                && (msg.media_path.is_none()
+                                                    || path_decode_failed
+                                                    || path_is_thumb)
+                                            {
+                                                missing_remote_media.push((
+                                                    wid.to_owned(),
+                                                    spec.clone(),
+                                                    msg.outgoing,
+                                                    msg.sender_jid.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let media_is_loading = queued_decode_now
+                                        || msg.media_path.as_deref().is_some_and(|p| {
+                                            img_inflight.contains(&(false, p.to_owned()))
+                                        })
+                                        || msg.wa_id.as_deref().is_some_and(|w| {
+                                            media_auto_inflight
+                                                .contains(&(active_account_id, w.to_owned()))
+                                        });
                                     let link_preview = if msg.body.contains("http://")
                                         || msg.body.contains("https://")
                                     {
@@ -3455,6 +3632,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         palette,
                                         msg,
                                         media_tex,
+                                        media_is_loading,
                                         sender_display_map.get(&msg.id),
                                         is_group,
                                         group_others_count,
@@ -3467,6 +3645,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         voice_progress,
                                         voice_speed,
                                         &mut action_download,
+                                        &mut action_load_inline_media,
                                         &mut action_open_lightbox,
                                         &mut action_reply,
                                         &mut action_react,
@@ -3633,8 +3812,49 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     });
             }
 
+            if let Some((auto_continue, force)) = action_fetch_history {
+                let _ = app.request_chat_older_history(
+                    active_account_id,
+                    chat_id,
+                    auto_continue,
+                    force,
+                );
+            }
             for path in missing_media_paths {
                 let _ = app.media_texture(ui.ctx(), &path);
+            }
+            if !missing_remote_media.is_empty() {
+                let chat_jid = chat_meta.wa_jid.clone().unwrap_or_default();
+                let mut queued_any_media = false;
+                for (wid, spec, outgoing, sender_jid) in missing_remote_media.into_iter().rev() {
+                    if app.maybe_auto_download_media(
+                        active_account_id,
+                        chat_jid.clone(),
+                        wid,
+                        spec,
+                        outgoing,
+                        sender_jid,
+                    ) {
+                        queued_any_media = true;
+                    }
+                }
+                if queued_any_media {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some((wid, spec, outgoing, sender_jid)) = action_load_inline_media {
+                let chat_jid = chat_meta.wa_jid.clone().unwrap_or_default();
+                app.request_media_download(
+                    active_account_id,
+                    chat_jid,
+                    wid,
+                    spec,
+                    false,
+                    false,
+                    outgoing,
+                    sender_jid,
+                );
+                ui.ctx().request_repaint();
             }
             for url in missing_preview_urls {
                 let _ = app.request_link_preview(ui.ctx(), &url);
@@ -3669,7 +3889,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 app.phone_dialog.open = true;
             }
 
-            if let Some((wa_id_opt, spec_opt, cached_path, fname, bytes)) = action_download {
+            if let Some((wa_id_opt, spec_opt, cached_path, fname, bytes, outgoing, sender_jid)) =
+                action_download
+            {
                 if let Some(p) = cached_path
                     .as_deref()
                     .filter(|p| std::path::Path::new(p).is_file())
@@ -3689,6 +3911,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         spec,
                         true,
                         false,
+                        outgoing,
+                        sender_jid,
                     );
                 } else {
                     app.record_download(&fname, bytes);
@@ -4204,6 +4428,7 @@ fn render_message_row(
     palette: &Palette,
     msg: &Message,
     media_tex: Option<&egui::TextureHandle>,
+    media_is_loading: bool,
     resolved_sender: Option<&(String, Color32)>,
     is_group: bool,
     group_others_count: Option<usize>,
@@ -4216,6 +4441,7 @@ fn render_message_row(
     voice_progress: f32,
     voice_speed: f32,
     action_download: &mut Option<DocDownloadAction>,
+    action_load_inline_media: &mut Option<InlineMediaLoadAction>,
     action_open_lightbox: &mut Option<u64>,
     action_reply: &mut Option<QuotedReply>,
     action_react: &mut Option<(u64, String)>,
@@ -4547,13 +4773,27 @@ fn render_message_row(
                             ui.painter().text(
                                 mr.center() + vec2(0.0, 12.0),
                                 egui::Align2::CENTER_CENTER,
-                                if msg.media_spec.is_some() {
-                                    "Click to download preview"
+                                if media_is_loading {
+                                    if is_sticker {
+                                        "Loading sticker…"
+                                    } else {
+                                        "Loading photo…"
+                                    }
+                                } else if msg.media_spec.is_some() {
+                                    if is_mobile {
+                                        "Tap to load photo"
+                                    } else {
+                                        "Click to load photo"
+                                    }
                                 } else {
                                     "Click to view in gallery"
                                 },
                                 FontId::proportional(10.5),
-                                palette.accent,
+                                if media_is_loading {
+                                    palette.secondary
+                                } else {
+                                    palette.accent
+                                },
                             );
                         }
                         if resp.hovered() {
@@ -4569,7 +4809,24 @@ fn render_message_row(
                             paint_media_time_pill(ui.painter(), mr);
                         }
                         if resp.clicked() && !multi_select {
-                            *action_open_lightbox = Some(msg.id);
+                            if !is_video {
+                                if let (Some(wid), Some(spec)) = (&msg.wa_id, &msg.media_spec) {
+                                    if !wid.is_empty() {
+                                        *action_load_inline_media = Some((
+                                            wid.clone(),
+                                            spec.clone(),
+                                            msg.outgoing,
+                                            msg.sender_jid.clone(),
+                                        ));
+                                    } else {
+                                        *action_open_lightbox = Some(msg.id);
+                                    }
+                                } else {
+                                    *action_open_lightbox = Some(msg.id);
+                                }
+                            } else {
+                                *action_open_lightbox = Some(msg.id);
+                            }
                         }
                         media_click_resp = Some(resp);
                     }
@@ -4865,6 +5122,8 @@ fn render_message_row(
                                                         msg.media_path.clone(),
                                                         att.filename.clone(),
                                                         att.size_bytes,
+                                                        msg.outgoing,
+                                                        msg.sender_jid.clone(),
                                                     ));
                                                 }
                                             },
@@ -6673,6 +6932,8 @@ fn show_contact_info_panel(
                         att.meta.clone(),
                         att.size_bytes,
                         m.timestamp.clone(),
+                        m.outgoing,
+                        m.sender_jid.clone(),
                     )
                 })
             })
@@ -6713,6 +6974,7 @@ fn show_contact_info_panel(
         std::collections::HashMap::new();
     if app.contact_info_tab == 0 {
         let gq = app.contact_info_gallery_query.trim().to_lowercase();
+        let mut missing_gallery_ids: Vec<u64> = Vec::new();
         for (mid, path_opt, _) in shared_media
             .iter()
             .filter(|(_, p, is_vid)| {
@@ -6723,9 +6985,41 @@ fn show_contact_info_panel(
             })
             .take(24)
         {
-            if let Some(p) = path_opt {
-                if let Some(tex) = app.media_texture(ui.ctx(), p) {
-                    thumb_map.insert(*mid, tex);
+            let loaded = path_opt
+                .as_deref()
+                .and_then(|p| app.media_texture(ui.ctx(), p));
+            if let Some(tex) = loaded {
+                thumb_map.insert(*mid, tex);
+            } else {
+                missing_gallery_ids.push(*mid);
+            }
+        }
+        if !missing_gallery_ids.is_empty() {
+            let active_account_id = app.active_account_id;
+            let chat_jid = chat.wa_jid.clone().unwrap_or_default();
+            for mid in missing_gallery_ids {
+                if let Some(m) = chat.messages.iter().find(|m| m.id == mid) {
+                    if let (Some(wid), Some(spec)) = (m.wa_id.as_deref(), m.media_spec.as_ref()) {
+                        if !wid.is_empty()
+                            && matches!(
+                                spec.kind,
+                                crate::model::MediaKind::Image | crate::model::MediaKind::Sticker
+                            )
+                            && (m.media_path.is_none()
+                                || m.media_path
+                                    .as_deref()
+                                    .is_some_and(|p| matches!(app.media_textures.get(p), Some(None))))
+                        {
+                            app.maybe_auto_download_media(
+                                active_account_id,
+                                chat_jid.clone(),
+                                wid.to_owned(),
+                                spec.clone(),
+                                m.outgoing,
+                                m.sender_jid.clone(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -7124,7 +7418,7 @@ fn show_contact_info_panel(
                                 .collect();
                             let filtered_files: Vec<_> = shared_files
                                 .iter()
-                                .filter(|(_, _, _, fname, meta, _, _)| {
+                                .filter(|(_, _, _, fname, meta, _, _, _, _)| {
                                     gq.is_empty()
                                         || fname.to_lowercase().contains(&gq)
                                         || meta.to_lowercase().contains(&gq)
@@ -7278,7 +7572,7 @@ fn show_contact_info_panel(
                                                 .color(palette.dim),
                                         );
                                     } else {
-                                        for (wa_id, spec, path, fname, meta, bytes, ts) in
+                                        for (wa_id, spec, path, fname, meta, bytes, ts, outgoing, sender_jid) in
                                             filtered_files.iter().take(20)
                                         {
                                             let row_resp = Frame::new()
@@ -7336,6 +7630,8 @@ fn show_contact_info_panel(
                                                     path.clone(),
                                                     fname.clone(),
                                                     *bytes,
+                                                    *outgoing,
+                                                    sender_jid.clone(),
                                                 ));
                                             }
                                             ui.add_space(4.0);
@@ -7665,8 +7961,8 @@ fn show_contact_info_panel(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
-                            if chat.is_group
-                                && ui.button("Sync older messages & names").clicked()
+                            if chat.wa_jid.is_some()
+                                && ui.button("Sync all message history from phone").clicked()
                             {
                                 sync_history = true;
                             }
@@ -7880,7 +8176,8 @@ fn show_contact_info_panel(
     if let Some(mid) = open_media_id {
         app.open_media_lightbox(chat.id, mid);
     }
-    if let Some((wa_id_opt, spec_opt, cached_path, fname, bytes)) = open_doc {
+    if let Some((wa_id_opt, spec_opt, cached_path, fname, bytes, outgoing, sender_jid)) = open_doc
+    {
         if let Some(p) = cached_path
             .as_deref()
             .filter(|p| std::path::Path::new(p).is_file())
@@ -7893,7 +8190,16 @@ fn show_contact_info_panel(
                 "Downloads",
             );
             let chat_jid = chat.wa_jid.clone().unwrap_or_default();
-            app.request_media_download(app.active_account_id, chat_jid, wid, spec, true, false);
+            app.request_media_download(
+                app.active_account_id,
+                chat_jid,
+                wid,
+                spec,
+                true,
+                false,
+                outgoing,
+                sender_jid,
+            );
         } else {
             app.record_download(&fname, bytes);
         }
@@ -7914,10 +8220,13 @@ fn show_contact_info_panel(
     }
     if sync_history {
         app.fetch_active_contact_details();
-        app.request_group_history_repair(app.active_account_id, chat.id, true);
+        if chat.is_group {
+            app.request_group_history_repair(app.active_account_id, chat.id, true);
+        }
+        let _ = app.request_chat_older_history(app.active_account_id, chat.id, true, true);
         app.push_toast(
-            "Syncing Group History",
-            "Requesting older messages and sender names from your phone…",
+            "Syncing Message History",
+            "Requesting full message history from your phone…",
             "Sync",
         );
     }
@@ -8651,6 +8960,7 @@ mod bubble_layout_tests {
                 ScrollArea::vertical().show(ui, |ui| {
                     let row_spacing = ui.spacing().item_spacing.y;
                     let mut action_download = None;
+                    let mut action_load_inline_media = None;
                     let mut action_open_lightbox = None;
                     let mut action_reply = None;
                     let mut action_react = None;
@@ -8686,6 +8996,7 @@ mod bubble_layout_tests {
                             &palette,
                             msg,
                             None,
+                            false,
                             sender_info.as_ref(),
                             idx == 2,
                             None,
@@ -8698,6 +9009,7 @@ mod bubble_layout_tests {
                             0.0,
                             1.0,
                             &mut action_download,
+                            &mut action_load_inline_media,
                             &mut action_open_lightbox,
                             &mut action_reply,
                             &mut action_react,
@@ -8857,6 +9169,7 @@ mod bubble_layout_tests {
                                     ui.set_max_width(inner_avail_w);
                                     for msg in &msgs {
                                         let mut d1 = None;
+                                        let mut d1_inline = None;
                                         let mut d2 = None;
                                         let mut d3 = None;
                                         let mut d4 = None;
@@ -8884,6 +9197,7 @@ mod bubble_layout_tests {
                                             &palette,
                                             msg,
                                             None,
+                                            false,
                                             None,
                                             false,
                                             None,
@@ -8896,6 +9210,7 @@ mod bubble_layout_tests {
                                             0.0,
                                             1.0,
                                             &mut d1,
+                                            &mut d1_inline,
                                             &mut d2,
                                             &mut d3,
                                             &mut d4,

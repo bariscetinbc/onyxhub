@@ -7,8 +7,8 @@ use egui::{
 use crate::app::{ACCOUNT_SWATCHES, ObsidianApp, swatch_index_for_provider};
 use crate::model::{AccountProvider, MainView};
 use crate::theme::{
-    Icon, Palette, click_ripple, icon_button, lerp_color, paint_icon, paint_provider_badge,
-    pill_chip, toggle_switch,
+    Icon, Palette, click_ripple, icon_button, lerp_color, paint_avatar, paint_icon,
+    paint_provider_badge, pill_chip, toggle_switch,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -572,7 +572,7 @@ pub fn render_qr_card_sized(ui: &mut Ui, payload: &str, card_px: f32) {
     }
 }
 
-/// ZapZap's `SendMessageToNumberDialog` (Ctrl+M).
+/// Contacts Directory & New Chat modal (Ctrl+M).
 fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.phone_dialog.open {
         return;
@@ -580,82 +580,357 @@ fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
     let mut open = app.phone_dialog.open;
     let mut submit = false;
     let mut cancel = false;
+    let mut picked_contact: Option<(u64, String, String)> = None;
+    let mut sync_contacts_accs: Vec<u64> = Vec::new();
+
+    let active_wa_id = app
+        .accounts
+        .iter()
+        .find(|a| a.id == app.active_account_id && a.provider == AccountProvider::WhatsApp)
+        .or_else(|| {
+            app.accounts
+                .iter()
+                .find(|a| a.enabled && a.provider == AccountProvider::WhatsApp)
+        })
+        .map(|a| a.id)
+        .unwrap_or(app.active_account_id);
+    let show_all_wa = app.settings.unified_chat;
+    let sync_target_ids: Vec<u64> = if show_all_wa {
+        let connected_wa: Vec<u64> = app
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && a.provider == AccountProvider::WhatsApp
+                    && app.link_status(a.id).is_connected()
+            })
+            .map(|a| a.id)
+            .collect();
+        if connected_wa.is_empty() {
+            vec![active_wa_id]
+        } else {
+            connected_wa
+        }
+    } else {
+        vec![active_wa_id]
+    };
+    let is_syncing = if show_all_wa {
+        app.accounts.iter().any(|a| {
+            a.enabled
+                && a.provider == AccountProvider::WhatsApp
+                && app.contacts_sync_inflight.contains(&a.id)
+        })
+    } else {
+        app.contacts_sync_inflight.contains(&active_wa_id)
+    };
+
+    let mut all_contacts: Vec<(crate::app::SyncedContactEntry, String)> = Vec::new();
+    for acc in &app.accounts {
+        if !acc.enabled || acc.provider != AccountProvider::WhatsApp {
+            continue;
+        }
+        if !show_all_wa && acc.id != active_wa_id {
+            continue;
+        }
+        let acc_name = acc.name.clone();
+        for c in crate::app::collect_synced_contacts(acc) {
+            all_contacts.push((c, acc_name.clone()));
+        }
+    }
+    if show_all_wa {
+        all_contacts.sort_by(|a, b| {
+            a.0.name
+                .to_lowercase()
+                .cmp(&b.0.name.to_lowercase())
+                .then_with(|| a.0.phone.cmp(&b.0.phone))
+        });
+    }
+    let total_contacts = all_contacts.len();
+    let cq = app.contacts_search.trim().to_lowercase();
+    let filtered_contacts: Vec<(crate::app::SyncedContactEntry, String)> = if cq.is_empty() {
+        all_contacts
+    } else {
+        all_contacts
+            .into_iter()
+            .filter(|(c, _)| {
+                c.name.to_lowercase().contains(&cq)
+                    || c.phone.to_lowercase().contains(&cq)
+                    || c.jid.to_lowercase().contains(&cq)
+            })
+            .collect()
+    };
 
     show_sheet_or_window(
         ctx,
-        "Message a Phone Number",
-        400.0,
-        240.0,
+        "Contacts & New Chat",
+        440.0,
+        480.0,
         14,
-        18,
+        16,
         palette.overlay,
         palette,
         &mut open,
         |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.label(
-                RichText::new(
-                    "Start a conversation without saving the contact to your address book.",
-                )
-                .size(12.5)
-                .color(palette.secondary),
-            );
-
+            ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Country").size(11.5).color(palette.dim));
-                    ui.add(
-                        TextEdit::singleline(&mut app.phone_dialog.country_code)
-                            .desired_width(68.0)
-                            .hint_text("+1"),
-                    );
-                });
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Phone number").size(11.5).color(palette.dim));
-                    ui.add(
-                        TextEdit::singleline(&mut app.phone_dialog.phone_number)
-                            .desired_width((ui.available_width() - 6.0).clamp(110.0, 275.0))
-                            .hint_text("555 019 8822"),
-                    );
-                });
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if pill_chip(
+                    ui,
+                    palette,
+                    &format!("Contacts ({total_contacts})"),
+                    None,
+                    app.phone_dialog_tab == 0,
+                )
+                .clicked()
+                {
+                    app.phone_dialog_tab = 0;
+                }
+                if pill_chip(
+                    ui,
+                    palette,
+                    "Phone Number",
+                    None,
+                    app.phone_dialog_tab == 1,
+                )
+                .clicked()
+                {
+                    app.phone_dialog_tab = 1;
+                }
             });
 
-            ui.label(
-                RichText::new("Initial message (optional)")
-                    .size(11.5)
-                    .color(palette.dim),
-            );
-            ui.add(
-                TextEdit::multiline(&mut app.phone_dialog.initial_message)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Hello! Reaching out regarding…"),
-            );
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if app.phone_dialog_tab == 0 {
+                ui.horizontal(|ui| {
+                    let sync_btn_w = if is_syncing { 96.0 } else { 126.0 };
+                    ui.add(
+                        TextEdit::singleline(&mut app.contacts_search)
+                            .desired_width((ui.available_width() - sync_btn_w - 8.0).max(110.0))
+                            .hint_text("Search contacts by name or phone…"),
+                    );
+                    let lbl = if is_syncing {
+                        "Syncing…"
+                    } else {
+                        "Sync from Phone"
+                    };
                     if ui
-                        .add(
+                        .add_enabled(
+                            !is_syncing,
                             egui::Button::new(
-                                RichText::new("Open Chat").strong().color(palette.on_accent),
+                                RichText::new(lbl).size(11.5).strong().color(palette.accent),
                             )
-                            .fill(palette.accent)
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.accent))
                             .corner_radius(CornerRadius::same(8)),
                         )
+                        .on_hover_text("Load full contact list from your connected phone")
                         .clicked()
                     {
-                        submit = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
+                        sync_contacts_accs = sync_target_ids.clone();
                     }
                 });
-            });
+
+                let list_h = (ui.available_height() - 40.0).max(140.0);
+                if filtered_contacts.is_empty() {
+                    Frame::new()
+                        .fill(palette.surface)
+                        .stroke(Stroke::new(1.0, palette.outline))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 18))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(if total_contacts == 0 {
+                                        if is_syncing {
+                                            "Syncing contacts from your phone…"
+                                        } else {
+                                            "No contacts loaded yet"
+                                        }
+                                    } else {
+                                        "No contacts match your search"
+                                    })
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.secondary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(if total_contacts == 0 {
+                                        "Connect WhatsApp and click 'Sync from Phone', or use the Phone Number tab."
+                                    } else {
+                                        "Try another name or phone number."
+                                    })
+                                    .size(11.5)
+                                    .color(palette.dim),
+                                );
+                            });
+                        });
+                } else {
+                    let row_h = 50.0;
+                    ScrollArea::vertical()
+                        .id_salt("contacts-directory-scroll")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, filtered_contacts.len(), |ui, row_range| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for idx in row_range {
+                                let (c, acc_name) = &filtered_contacts[idx];
+                                let initials = crate::app::make_initials(&c.name);
+                                let card = Frame::new()
+                                    .fill(palette.surface)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ar, _) = ui.allocate_exact_size(
+                                                vec2(32.0, 32.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_avatar(
+                                                ui.painter(),
+                                                ar.center(),
+                                                15.0,
+                                                c.avatar_seed,
+                                                &initials,
+                                                false,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.label(
+                                                    RichText::new(&c.name)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(palette.text),
+                                                );
+                                                let sub = if show_all_wa {
+                                                    format!("{} · {acc_name}", c.phone)
+                                                } else {
+                                                    c.phone.clone()
+                                                };
+                                                ui.label(
+                                                    RichText::new(sub)
+                                                        .size(11.0)
+                                                        .color(palette.dim),
+                                                );
+                                            });
+                                            if c.existing_chat_id.is_some() {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        Frame::new()
+                                                            .fill(palette.accent_dim)
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .inner_margin(Margin::symmetric(6, 2))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new("Chat")
+                                                                        .size(10.0)
+                                                                        .strong()
+                                                                        .color(palette.accent),
+                                                                );
+                                                            });
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if card.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if card.clicked() {
+                                    picked_contact =
+                                        Some((c.account_id, c.jid.clone(), c.name.clone()));
+                                }
+                            }
+                        });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Start a conversation without saving the contact to your address book.",
+                    )
+                    .size(12.5)
+                    .color(palette.secondary),
+                );
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Country").size(11.5).color(palette.dim));
+                        ui.add(
+                            TextEdit::singleline(&mut app.phone_dialog.country_code)
+                                .desired_width(68.0)
+                                .hint_text("+1"),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Phone number").size(11.5).color(palette.dim));
+                        ui.add(
+                            TextEdit::singleline(&mut app.phone_dialog.phone_number)
+                                .desired_width((ui.available_width() - 6.0).clamp(110.0, 275.0))
+                                .hint_text("555 019 8822"),
+                        );
+                    });
+                });
+
+                ui.label(
+                    RichText::new("Initial message (optional)")
+                        .size(11.5)
+                        .color(palette.dim),
+                );
+                ui.add(
+                    TextEdit::multiline(&mut app.phone_dialog.initial_message)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Hello! Reaching out regarding…"),
+                );
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Chat").strong().color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            }
         },
     );
 
     app.phone_dialog.open = open && !cancel;
+    for (idx, aid) in sync_contacts_accs.into_iter().enumerate() {
+        app.request_contacts_sync(aid, idx == 0);
+    }
+    if let Some((aid, jid, cname)) = picked_contact {
+        app.open_or_start_chat_with_contact(aid, &jid, &cname);
+        app.contacts_search.clear();
+        app.phone_dialog.open = false;
+    }
     if submit {
         let cc = app.phone_dialog.country_code.clone();
         let num = app.phone_dialog.phone_number.clone();
@@ -2821,6 +3096,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                 is_sticker,
                                 wa_id: m.wa_id.clone(),
                                 spec: m.media_spec.clone(),
+                                outgoing: m.outgoing,
+                                sender_jid: m.sender_jid.clone(),
                             }
                         })
                         .collect();
@@ -2854,13 +3131,17 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
         app.media_texture(ctx, &current.path)
     };
 
+    let tex_failed =
+        !current.path.is_empty() && matches!(app.media_textures.get(&current.path), Some(None));
     let path_exists = if main_tex.is_some() {
         true
+    } else if tex_failed {
+        false
     } else {
         !current.path.is_empty() && std::path::Path::new(&current.path).is_file()
     };
 
-    // Auto-request full-res photo when viewing a thumbnail, deleted file, or uncached image
+    // Auto-request full-res photo when viewing a thumbnail, deleted/corrupt file, or uncached image
     if !current.is_video && (!path_exists || current.path.contains("_thumb_")) {
         if let (Some(wid), Some(spec)) = (current.wa_id.clone(), current.spec.clone()) {
             let need_req = app
@@ -2875,6 +3156,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     spec,
                     false,
                     false,
+                    current.outgoing,
+                    current.sender_jid.clone(),
                 );
             }
         }
@@ -4099,6 +4382,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 spec,
                 false,
                 false,
+                current.outgoing,
+                current.sender_jid.clone(),
             );
         } else if !current.path.is_empty() {
             crate::desktop_services::open_local_file(std::path::Path::new(&current.path));
@@ -4129,6 +4414,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     spec,
                     true,
                     false,
+                    current.outgoing,
+                    current.sender_jid.clone(),
                 );
             }
         } else {

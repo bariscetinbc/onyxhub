@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "obsidian-chat"
-version = "3.2.0"
+version = "3.2.5"
 dependencies = [
  "arboard",
  "chrono",

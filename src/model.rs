@@ -174,6 +174,7 @@ pub struct AppSettings {
     pub show_account_rail: bool,
     pub show_chat_sidebar: bool,
     pub show_menu_bar: bool,
+    #[serde(default = "default_true")]
     pub integrated_account_selector: bool,
     pub zoom_percent: u16,
 
@@ -295,7 +296,7 @@ impl Default for AppSettings {
             show_account_rail: true,
             show_chat_sidebar: true,
             show_menu_bar: false,
-            integrated_account_selector: false,
+            integrated_account_selector: true,
             zoom_percent: 100,
 
             floating_panel_enabled: true,

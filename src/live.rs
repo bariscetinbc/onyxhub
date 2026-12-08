@@ -21,8 +21,9 @@ use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::{
     AppStateResyncMode, GroupCreateOptions, GroupDescription, GroupParticipantOptions,
-    GroupSubject, PresencePolicy, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
-    ProfilePictureType, StatusSendOptions, UploadOptions, WAPatchName,
+    GroupSubject, MediaReuploadRequest, MediaRetryResult, MessageId, MessageRef, PresencePolicy,
+    PreviousDescription, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+    StatusSendOptions, UploadOptions, WAPatchName,
 };
 
 use crate::model::{
@@ -372,11 +373,13 @@ pub enum LiveEvent {
         filename: String,
         size_bytes: u64,
         auto_play_voice: bool,
+        refreshed_direct_path: Option<String>,
     },
     MediaDownloadFailed {
         account_id: u64,
         wa_id: String,
         error: String,
+        silent: bool,
     },
     PollCreated {
         account_id: u64,
@@ -414,6 +417,16 @@ pub enum LiveEvent {
         group_jid: String,
         message: String,
         left_group: bool,
+    },
+    ContactsSyncComplete {
+        account_id: u64,
+        synced: bool,
+    },
+    HistoryFetchResult {
+        account_id: u64,
+        chat_jid: String,
+        ok: bool,
+        error: Option<String>,
     },
     ServerReadReceiptsState {
         account_id: u64,
@@ -517,6 +530,9 @@ pub enum LiveCommand {
         spec: MediaDownloadSpec,
         save_to_downloads: Option<PathBuf>,
         auto_play_voice: bool,
+        silent: bool,
+        outgoing: bool,
+        sender_jid: Option<String>,
     },
     MarkRead {
         account_id: u64,
@@ -1686,12 +1702,58 @@ impl LiveManager {
                                 spec,
                                 save_to_downloads,
                                 auto_play_voice,
+                                silent,
+                                outgoing,
+                                sender_jid,
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
+                                        let ext = extension_for_media(
+                                            spec.kind,
+                                            &spec.mimetype,
+                                            spec.filename.as_deref(),
+                                        );
+                                        let cache_path = media_cache_path(
+                                            account_id,
+                                            &wa_id,
+                                            &ext,
+                                            false,
+                                        );
+                                        let filename = spec
+                                            .filename
+                                            .clone()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| format!("media_{wa_id}.{ext}"));
+                                        if !wa_id.is_empty() && cache_path.is_file() {
+                                            if let Ok(existing) = std::fs::read(&cache_path) {
+                                                if is_valid_cached_media_bytes(spec.kind, &existing) {
+                                                    let saved_dl = write_optional_download_copy(
+                                                        save_to_downloads.as_deref(),
+                                                        &filename,
+                                                        &existing,
+                                                    );
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::MediaDownloaded {
+                                                            account_id,
+                                                            chat_jid,
+                                                            wa_id,
+                                                            local_path: cache_path,
+                                                            saved_download_path: saved_dl,
+                                                            filename,
+                                                            size_bytes: existing.len() as u64,
+                                                            auto_play_voice,
+                                                            refreshed_direct_path: None,
+                                                        },
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
                                         let mtype = match spec.kind {
                                             MediaKind::Image => MediaType::Image,
                                             MediaKind::Video => MediaType::Video,
@@ -1699,100 +1761,129 @@ impl LiveManager {
                                             MediaKind::Document => MediaType::Document,
                                             MediaKind::Sticker => MediaType::Sticker,
                                         };
+                                        let initial_dp =
+                                            normalize_direct_path(Some(&spec.direct_path), None)
+                                                .unwrap_or_else(|| spec.direct_path.clone());
                                         let params = DownloadParams::encrypted(
-                                            spec.direct_path.clone(),
+                                            initial_dp,
                                             &spec.media_key,
                                             &spec.file_sha256,
                                             &spec.file_enc_sha256,
                                             spec.file_length,
                                             mtype,
                                         );
-                                        match params {
-                                            Ok(p) => {
-                                                let limits = DownloadLimits::new(
-                                                    64 * 1024 * 1024,
-                                                    64 * 1024 * 1024,
-                                                );
-                                                match client.download(&p, limits).await {
-                                                    Ok(bytes) => {
-                                                        let ext = extension_for_media(
-                                                            spec.kind,
-                                                            &spec.mimetype,
-                                                            spec.filename.as_deref(),
-                                                        );
-                                                        let cache_path = media_cache_path(
-                                                            account_id,
+                                        let limits = DownloadLimits::new(
+                                            64 * 1024 * 1024,
+                                            64 * 1024 * 1024,
+                                        );
+                                        let download_result = match params {
+                                            Ok(p) => match client.download(&p, limits).await {
+                                                Ok(bytes) => Ok((bytes, None)),
+                                                Err(first_err) => {
+                                                    if let Some(fresh_dp) =
+                                                        try_media_reupload_direct_path(
+                                                            &client,
+                                                            &chat_jid,
                                                             &wa_id,
-                                                            &ext,
-                                                            false,
-                                                        );
-                                                        if let Some(parent) = cache_path.parent() {
-                                                            let _ = std::fs::create_dir_all(parent);
-                                                        }
-                                                        if let Err(err) = std::fs::write(&cache_path, &bytes) {
-                                                            emit(
-                                                                &tx,
-                                                                &wk,
-                                                                LiveEvent::MediaDownloadFailed {
-                                                                    account_id,
-                                                                    wa_id,
-                                                                    error: format!("Save failed: {err}"),
-                                                                },
-                                                            );
-                                                            return;
-                                                        }
-                                                        let filename = spec
-                                                            .filename
-                                                            .clone()
-                                                            .filter(|s| !s.trim().is_empty())
-                                                            .unwrap_or_else(|| {
-                                                                format!("media_{wa_id}.{ext}")
-                                                            });
-                                                        let mut saved_dl: Option<PathBuf> = None;
-                                                        if let Some(dl_dir) = save_to_downloads {
-                                                            let _ = std::fs::create_dir_all(&dl_dir);
-                                                            let dest = dl_dir.join(&filename);
-                                                            if std::fs::write(&dest, &bytes).is_ok() {
-                                                                saved_dl = Some(dest);
-                                                            }
-                                                        }
-                                                        emit(
-                                                            &tx,
-                                                            &wk,
-                                                            LiveEvent::MediaDownloaded {
-                                                                account_id,
-                                                                chat_jid,
-                                                                wa_id,
-                                                                local_path: cache_path,
-                                                                saved_download_path: saved_dl,
-                                                                filename,
-                                                                size_bytes: bytes.len() as u64,
-                                                                auto_play_voice,
+                                                            outgoing,
+                                                            sender_jid.as_deref(),
+                                                            &spec.media_key,
+                                                        )
+                                                        .await
+                                                    {
+                                                        match DownloadParams::encrypted(
+                                                            fresh_dp.clone(),
+                                                            &spec.media_key,
+                                                            &spec.file_sha256,
+                                                            &spec.file_enc_sha256,
+                                                            spec.file_length,
+                                                            mtype,
+                                                        ) {
+                                                            Ok(retry_p) => match client
+                                                                .download(&retry_p, limits)
+                                                                .await
+                                                            {
+                                                                Ok(bytes) => {
+                                                                    Ok((bytes, Some(fresh_dp)))
+                                                                }
+                                                                Err(_) => Err(format!(
+                                                                    "Download failed: {first_err}"
+                                                                )),
                                                             },
-                                                        );
+                                                            Err(_) => Err(format!(
+                                                                "Download failed: {first_err}"
+                                                            )),
+                                                        }
+                                                    } else {
+                                                        Err(format!("Download failed: {first_err}"))
                                                     }
-                                                    Err(err) => emit(
+                                                }
+                                            },
+                                            Err(err) => Err(format!("Invalid media metadata: {err}")),
+                                        };
+                                        match download_result {
+                                            Ok((bytes, refreshed_direct_path)) => {
+                                                if let Some(parent) = cache_path.parent() {
+                                                    let _ = std::fs::create_dir_all(parent);
+                                                }
+                                                if let Err(err) = std::fs::write(&cache_path, &bytes)
+                                                {
+                                                    emit(
                                                         &tx,
                                                         &wk,
                                                         LiveEvent::MediaDownloadFailed {
                                                             account_id,
                                                             wa_id,
-                                                            error: format!("Download failed: {err}"),
+                                                            error: format!("Save failed: {err}"),
+                                                            silent,
                                                         },
-                                                    ),
+                                                    );
+                                                    return;
                                                 }
+                                                let saved_dl = write_optional_download_copy(
+                                                    save_to_downloads.as_deref(),
+                                                    &filename,
+                                                    &bytes,
+                                                );
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::MediaDownloaded {
+                                                        account_id,
+                                                        chat_jid,
+                                                        wa_id,
+                                                        local_path: cache_path,
+                                                        saved_download_path: saved_dl,
+                                                        filename,
+                                                        size_bytes: bytes.len() as u64,
+                                                        auto_play_voice,
+                                                        refreshed_direct_path,
+                                                    },
+                                                );
                                             }
-                                            Err(err) => emit(
+                                            Err(error) => emit(
                                                 &tx,
                                                 &wk,
                                                 LiveEvent::MediaDownloadFailed {
                                                     account_id,
                                                     wa_id,
-                                                    error: format!("Invalid media metadata: {err}"),
+                                                    error,
+                                                    silent,
                                                 },
                                             ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MediaDownloadFailed {
+                                            account_id,
+                                            wa_id,
+                                            error: "Account session is offline.".to_owned(),
+                                            silent,
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::MarkRead {
@@ -1822,14 +1913,29 @@ impl LiveManager {
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
-                                        // 1. Replay phonebook contacts from WhatsApp app-state so
+                                        // 1. Replay ALL phonebook contacts from WhatsApp app-state so
                                         // saved names (full_name / first_name) arrive via ContactUpdate.
-                                        let _ = client
+                                        let res1 = client
                                             .resync_app_state(
                                                 [WAPatchName::CriticalUnblockLow],
                                                 AppStateResyncMode::Snapshot,
                                             )
                                             .await;
+                                        let mut synced = res1
+                                            .as_ref()
+                                            .is_ok_and(|rep| rep.synced.contains(&WAPatchName::CriticalUnblockLow));
+                                        if !synced {
+                                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                            let res2 = client
+                                                .resync_app_state(
+                                                    [WAPatchName::CriticalUnblockLow],
+                                                    AppStateResyncMode::Snapshot,
+                                                )
+                                                .await;
+                                            synced = res2.as_ref().is_ok_and(|rep| {
+                                                rep.synced.contains(&WAPatchName::CriticalUnblockLow)
+                                            });
+                                        }
 
                                         // 2. Fetch all participating groups to populate group titles
                                         // and member counts immediately.
@@ -1889,7 +1995,21 @@ impl LiveManager {
                                                 },
                                             );
                                         }
+                                        emit(
+                                            &tx,
+                                            &wk,
+                                            LiveEvent::ContactsSyncComplete { account_id, synced },
+                                        );
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::ContactsSyncComplete {
+                                            account_id,
+                                            synced: false,
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::SyncServerReadReceipts {
@@ -2292,8 +2412,8 @@ impl LiveManager {
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
-                                        if let Ok(parsed) = chat_jid.parse::<Jid>() {
-                                            match client
+                                        match chat_jid.parse::<Jid>() {
+                                            Ok(parsed) => match client
                                                 .fetch_message_history(
                                                     &parsed,
                                                     &anchor_msg_id,
@@ -2303,29 +2423,75 @@ impl LiveManager {
                                                 )
                                                 .await
                                             {
-                                                Ok(_) => emit(
-                                                    &tx,
-                                                    &wk,
-                                                    LiveEvent::Log {
-                                                        level: "INFO",
-                                                        message: format!(
-                                                            "Requested on-demand history ({count} msgs) for {chat_jid}."
-                                                        ),
-                                                    },
-                                                ),
-                                                Err(err) => emit(
-                                                    &tx,
-                                                    &wk,
-                                                    LiveEvent::Log {
-                                                        level: "WARN",
-                                                        message: format!(
-                                                            "On-demand history request for {chat_jid} failed: {err}"
-                                                        ),
-                                                    },
-                                                ),
-                                            }
+                                                Ok(_) => {
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::Log {
+                                                            level: "INFO",
+                                                            message: format!(
+                                                                "Requested on-demand history ({count} msgs) for {chat_jid}."
+                                                            ),
+                                                        },
+                                                    );
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::HistoryFetchResult {
+                                                            account_id,
+                                                            chat_jid,
+                                                            ok: true,
+                                                            error: None,
+                                                        },
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    let err_str = err.to_string();
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::Log {
+                                                            level: "WARN",
+                                                            message: format!(
+                                                                "On-demand history request for {chat_jid} failed: {err_str}"
+                                                            ),
+                                                        },
+                                                    );
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::HistoryFetchResult {
+                                                            account_id,
+                                                            chat_jid,
+                                                            ok: false,
+                                                            error: Some(err_str),
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::HistoryFetchResult {
+                                                    account_id,
+                                                    chat_jid,
+                                                    ok: false,
+                                                    error: Some(err.to_string()),
+                                                },
+                                            ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::HistoryFetchResult {
+                                            account_id,
+                                            chat_jid,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::EditMessage {
@@ -3493,6 +3659,22 @@ impl LiveManager {
     }
 }
 
+fn finalize_history_sync_messages(msgs: &mut [LiveMessageData]) {
+    msgs.sort_by_key(|m| m.timestamp_secs);
+}
+
+fn full_history_sync_config() -> wa::device_props::HistorySyncConfig {
+    let mut cfg = whatsapp_rust::wacore::store::device::default_history_sync_config();
+    cfg.full_sync_days_limit = Some(3650);
+    cfg.full_sync_size_mb_limit = Some(1024);
+    cfg.storage_quota_mb = Some(1024);
+    cfg.recent_sync_days_limit = Some(365);
+    cfg.on_demand_ready = Some(true);
+    cfg.complete_on_demand_ready = Some(true);
+    cfg.support_group_history = Some(true);
+    cfg
+}
+
 async fn start_or_relink_session(
     account_id: u64,
     db_path: PathBuf,
@@ -3541,7 +3723,9 @@ async fn start_or_relink_session(
                     DevicePropsOverride::new()
                         .with_os(zapfast_device_name())
                         .with_version(zapfast_app_version())
-                        .with_platform_type(wa::device_props::PlatformType::DESKTOP),
+                        .with_platform_type(wa::device_props::PlatformType::DESKTOP)
+                        .with_require_full_sync(true)
+                        .with_history_sync_config(full_history_sync_config()),
                 )
                 .with_event_handler(handler)
                 .build()
@@ -4262,11 +4446,7 @@ impl EventHandler for BridgeEventHandler {
                                 reactions,
                             });
                         }
-                        msgs.sort_by_key(|m| m.timestamp_secs);
-                        if msgs.len() > 80 {
-                            let drop_n = msgs.len() - 80;
-                            msgs.drain(0..drop_n);
-                        }
+                        finalize_history_sync_messages(&mut msgs);
                         let conv_ts = conv.conversation_timestamp.map(|t| t as i64).unwrap_or(0);
                         let msg_ts = msgs.last().map(|m| m.timestamp_secs).unwrap_or(0);
                         let last_ts = conv_ts.max(msg_ts);
@@ -4635,18 +4815,19 @@ impl EventHandler for BridgeEventHandler {
                     let (time_label, _) = format_unix_ts(ts);
                     let wa_id = inbound.info.id.to_string();
                     let extracted = extract_wa_media(self.account_id, &wa_id, &inbound.message);
-                    if let Some(spec) = extracted.media_spec.as_ref() {
-                        if matches!(spec.kind, MediaKind::Image | MediaKind::Sticker) {
-                            let _ = self.cmd_tx.send(LiveCommand::DownloadMedia {
-                                account_id: self.account_id,
-                                chat_jid: chat_jid.clone(),
-                                wa_id: wa_id.clone(),
-                                spec: spec.clone(),
-                                save_to_downloads: None,
-                                auto_play_voice: false,
-                            });
-                        }
-                    }
+                    let already_full = extracted
+                        .media_path
+                        .as_deref()
+                        .is_some_and(|p| p.contains("_full_") && std::path::Path::new(p).is_file());
+                    let auto_dl_req = if !already_full {
+                        extracted
+                            .media_spec
+                            .as_ref()
+                            .filter(|s| matches!(s.kind, MediaKind::Image | MediaKind::Sticker))
+                            .map(|spec| (chat_jid.clone(), wa_id.clone(), spec.clone()))
+                    } else {
+                        None
+                    };
                     let sender_jid_str = inbound.info.source.sender.to_non_ad().to_string();
                     let sender_alt_str = inbound
                         .info
@@ -4676,6 +4857,7 @@ impl EventHandler for BridgeEventHandler {
                             }
                         }
                     }
+                    let sender_jid_for_dl = (!outgoing).then(|| sender_jid_str.clone());
                     let live_msg = LiveMessageData {
                         wa_id,
                         sender,
@@ -4822,6 +5004,19 @@ impl EventHandler for BridgeEventHandler {
                             msg: Box::new(live_msg),
                         },
                     );
+                    if let Some((dl_chat_jid, dl_wa_id, dl_spec)) = auto_dl_req {
+                        let _ = self.cmd_tx.send(LiveCommand::DownloadMedia {
+                            account_id: self.account_id,
+                            chat_jid: dl_chat_jid,
+                            wa_id: dl_wa_id,
+                            spec: dl_spec,
+                            save_to_downloads: None,
+                            auto_play_voice: false,
+                            silent: true,
+                            outgoing,
+                            sender_jid: sender_jid_for_dl,
+                        });
+                    }
                 }
             }
             Event::UndecryptableMessage(u) => {
@@ -5260,13 +5455,21 @@ fn describe_wa_message(msg: &wa::Message) -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    if let Some(img) = base.image_message.as_option() {
+    if let Some(img) = base
+        .image_message
+        .as_option()
+        .or_else(|| base.instant_image_message.as_option())
+    {
         if let Some(cap) = img.caption.as_deref().filter(|s| !s.trim().is_empty()) {
             return Some(format!("Photo: {}", cap.trim()));
         }
         return Some("Photo".to_owned());
     }
-    if let Some(vid) = base.video_message.as_option() {
+    if let Some(vid) = base
+        .video_message
+        .as_option()
+        .or_else(|| base.instant_video_message.as_option())
+    {
         if let Some(cap) = vid.caption.as_deref().filter(|s| !s.trim().is_empty()) {
             return Some(format!("Video: {}", cap.trim()));
         }
@@ -5617,12 +5820,58 @@ fn extension_for_media(kind: MediaKind, mimetype: &str, filename: Option<&str>) 
     }
 }
 
-fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 32 {
+fn is_valid_cached_media_bytes(kind: MediaKind, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if matches!(kind, MediaKind::Image | MediaKind::Sticker) {
+        image::guess_format(bytes).is_ok()
+    } else {
+        true
+    }
+}
+
+fn existing_full_media_cache_path(
+    account_id: u64,
+    wa_id: &str,
+    kind: MediaKind,
+    mimetype: &str,
+    filename: Option<&str>,
+) -> Option<String> {
+    if wa_id.is_empty() {
         return None;
     }
-    let path = media_cache_path(account_id, wa_id, "jpg", true);
-    if !path.exists() {
+    let ext = extension_for_media(kind, mimetype, filename);
+    let path = media_cache_path(account_id, wa_id, &ext, false);
+    if !path.is_file() {
+        return None;
+    }
+    let valid = if matches!(kind, MediaKind::Image | MediaKind::Sticker) {
+        std::fs::read(&path)
+            .ok()
+            .is_some_and(|b| is_valid_cached_media_bytes(kind, &b))
+    } else {
+        std::fs::metadata(&path).ok().is_some_and(|m| m.len() > 0)
+    };
+    valid.then(|| path.to_string_lossy().into_owned())
+}
+
+fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> {
+    if wa_id.is_empty() || bytes.len() < 32 {
+        return None;
+    }
+    let ext = match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::WebP => "webp",
+        _ => return None,
+    };
+    let path = media_cache_path(account_id, wa_id, ext, true);
+    let needs_write = !path.is_file()
+        || std::fs::metadata(&path)
+            .ok()
+            .is_none_or(|m| m.len() == 0);
+    if needs_write {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -5633,10 +5882,83 @@ fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> 
     Some(path.to_string_lossy().into_owned())
 }
 
+fn write_optional_download_copy(
+    dl_dir: Option<&std::path::Path>,
+    filename: &str,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    let dir = dl_dir?;
+    let _ = std::fs::create_dir_all(dir);
+    let dest = dir.join(filename);
+    std::fs::write(&dest, bytes).ok().map(|_| dest)
+}
+
+async fn try_media_reupload_direct_path(
+    client: &whatsapp_rust::Client,
+    chat_jid: &str,
+    wa_id: &str,
+    outgoing: bool,
+    sender_jid: Option<&str>,
+    media_key: &[u8],
+) -> Option<String> {
+    if wa_id.is_empty() || media_key.len() != 32 {
+        return None;
+    }
+    let key_arr: [u8; 32] = media_key.try_into().ok()?;
+    let chat = chat_jid.parse::<Jid>().ok()?;
+    let msg_id = MessageId::new(wa_id).ok()?;
+    let sender = if outgoing {
+        None
+    } else {
+        sender_jid.and_then(|s| s.parse::<Jid>().ok())
+    };
+    let target = MessageRef::new(&chat, msg_id, sender.as_ref(), outgoing).ok()?;
+    match client
+        .media_reupload()
+        .request(&MediaReuploadRequest {
+            target,
+            media_key: &key_arr,
+        })
+        .await
+    {
+        Ok(MediaRetryResult::Success { direct_path }) => {
+            Some(normalize_direct_path(Some(&direct_path), None).unwrap_or(direct_path))
+        }
+        _ => None,
+    }
+}
+
+fn normalize_direct_path(direct_path: Option<&String>, url: Option<&String>) -> Option<String> {
+    for cand in [direct_path, url].into_iter().flatten() {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(after_scheme) = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+        {
+            if let Some(slash_idx) = after_scheme.find('/') {
+                let path_part = &after_scheme[slash_idx..];
+                if path_part.len() > 1 {
+                    return Some(path_part.to_owned());
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            return Some(trimmed.to_owned());
+        }
+        return Some(format!("/{trimmed}"));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_spec(
     kind: MediaKind,
     direct_path: Option<&String>,
+    url: Option<&String>,
     media_key: Option<&Vec<u8>>,
     file_sha256: Option<&Vec<u8>>,
     file_enc_sha256: Option<&Vec<u8>>,
@@ -5644,7 +5966,7 @@ fn make_spec(
     mimetype: Option<&String>,
     filename: Option<String>,
 ) -> Option<MediaDownloadSpec> {
-    let dp = direct_path.filter(|s| !s.is_empty())?.clone();
+    let dp = normalize_direct_path(direct_path, url)?;
     let mk = media_key.filter(|b| b.len() == 32)?.clone();
     let sha = file_sha256.filter(|b| b.len() == 32)?.clone();
     let esha = file_enc_sha256.filter(|b| b.len() == 32)?.clone();
@@ -5664,7 +5986,11 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
     let base = msg.get_base_message();
     let mut out = ExtractedMedia::default();
 
-    if let Some(img) = base.image_message.as_option() {
+    if let Some(img) = base
+        .image_message
+        .as_option()
+        .or_else(|| base.instant_image_message.as_option())
+    {
         let cap = img
             .caption
             .as_deref()
@@ -5673,12 +5999,22 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
             .map(ToOwned::to_owned);
         out.body_override = Some(cap.clone().unwrap_or_default());
         out.media_caption = Some(cap.unwrap_or_else(|| "Photo".to_owned()));
-        if let Some(thumb) = img.jpeg_thumbnail.as_deref() {
-            out.media_path = save_thumbnail(account_id, wa_id, thumb);
-        }
+        out.media_path = existing_full_media_cache_path(
+            account_id,
+            wa_id,
+            MediaKind::Image,
+            img.mimetype.as_deref().unwrap_or(""),
+            None,
+        )
+        .or_else(|| {
+            img.jpeg_thumbnail
+                .as_deref()
+                .and_then(|thumb| save_thumbnail(account_id, wa_id, thumb))
+        });
         out.media_spec = make_spec(
             MediaKind::Image,
             img.direct_path.as_ref(),
+            img.url.as_ref(),
             img.media_key.as_ref(),
             img.file_sha256.as_ref(),
             img.file_enc_sha256.as_ref(),
@@ -5692,12 +6028,22 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
     if let Some(stk) = base.sticker_message.as_option() {
         out.body_override = Some(String::new());
         out.media_caption = Some("Sticker".to_owned());
-        if let Some(thumb) = stk.png_thumbnail.as_deref() {
-            out.media_path = save_thumbnail(account_id, wa_id, thumb);
-        }
+        out.media_path = existing_full_media_cache_path(
+            account_id,
+            wa_id,
+            MediaKind::Sticker,
+            stk.mimetype.as_deref().unwrap_or(""),
+            None,
+        )
+        .or_else(|| {
+            stk.png_thumbnail
+                .as_deref()
+                .and_then(|thumb| save_thumbnail(account_id, wa_id, thumb))
+        });
         out.media_spec = make_spec(
             MediaKind::Sticker,
             stk.direct_path.as_ref(),
+            stk.url.as_ref(),
             stk.media_key.as_ref(),
             stk.file_sha256.as_ref(),
             stk.file_enc_sha256.as_ref(),
@@ -5708,7 +6054,12 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
         return out;
     }
 
-    if let Some(vid) = base.video_message.as_option() {
+    if let Some(vid) = base
+        .video_message
+        .as_option()
+        .or_else(|| base.instant_video_message.as_option())
+        .or_else(|| base.ptv_message.as_option())
+    {
         let cap = vid
             .caption
             .as_deref()
@@ -5717,12 +6068,22 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
             .map(ToOwned::to_owned);
         out.body_override = Some(cap.clone().unwrap_or_default());
         out.media_caption = Some(cap.unwrap_or_else(|| "Video".to_owned()));
-        if let Some(thumb) = vid.jpeg_thumbnail.as_deref() {
-            out.media_path = save_thumbnail(account_id, wa_id, thumb);
-        }
+        out.media_path = existing_full_media_cache_path(
+            account_id,
+            wa_id,
+            MediaKind::Video,
+            vid.mimetype.as_deref().unwrap_or(""),
+            None,
+        )
+        .or_else(|| {
+            vid.jpeg_thumbnail
+                .as_deref()
+                .and_then(|thumb| save_thumbnail(account_id, wa_id, thumb))
+        });
         out.media_spec = make_spec(
             MediaKind::Video,
             vid.direct_path.as_ref(),
+            vid.url.as_ref(),
             vid.media_key.as_ref(),
             vid.file_sha256.as_ref(),
             vid.file_enc_sha256.as_ref(),
@@ -5763,6 +6124,7 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
         out.media_spec = make_spec(
             MediaKind::Document,
             doc.direct_path.as_ref(),
+            doc.url.as_ref(),
             doc.media_key.as_ref(),
             doc.file_sha256.as_ref(),
             doc.file_enc_sha256.as_ref(),
@@ -5797,6 +6159,7 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
         out.media_spec = make_spec(
             MediaKind::Audio,
             aud.direct_path.as_ref(),
+            aud.url.as_ref(),
             aud.media_key.as_ref(),
             aud.file_sha256.as_ref(),
             aud.file_enc_sha256.as_ref(),
@@ -6311,5 +6674,173 @@ mod bg_sync_tests {
         assert_eq!(current_presence_policy(), PresencePolicy::Manual);
         set_hide_my_online_status(false);
         assert_eq!(current_presence_policy(), PresencePolicy::Automatic);
+    }
+
+    struct CleanupTestFile(PathBuf);
+    impl Drop for CleanupTestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn sample_encoded_image(fmt: image::ImageFormat) -> Vec<u8> {
+        let mut img = image::RgbImage::new(16, 16);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x * 15) as u8, (y * 15) as u8, 128]);
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cursor, fmt)
+            .expect("encode test image");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn save_thumbnail_rejects_corrupt_bytes_and_writes_valid_image_with_matching_ext() {
+        let aid = 9_999_881;
+        assert_eq!(save_thumbnail(aid, "TEST_CORRUPT_01", &[0u8; 64]), None);
+        assert_eq!(save_thumbnail(aid, "TEST_TINY_01", &[0xFF, 0xD8, 0xFF]), None);
+
+        let png_bytes = sample_encoded_image(image::ImageFormat::Png);
+        assert!(png_bytes.len() >= 32);
+        let expected_png = media_cache_path(aid, "TEST_VALID_PNG_01", "png", true);
+        let _guard_png = CleanupTestFile(expected_png.clone());
+        let saved_png = save_thumbnail(aid, "TEST_VALID_PNG_01", &png_bytes);
+        assert_eq!(
+            saved_png.as_deref(),
+            Some(expected_png.to_string_lossy().as_ref())
+        );
+        assert!(expected_png.is_file());
+
+        let jpg_bytes = sample_encoded_image(image::ImageFormat::Jpeg);
+        assert!(jpg_bytes.len() >= 32);
+        let expected_jpg = media_cache_path(aid, "TEST_VALID_JPG_01", "jpg", true);
+        let _guard_jpg = CleanupTestFile(expected_jpg.clone());
+        let saved_jpg = save_thumbnail(aid, "TEST_VALID_JPG_01", &jpg_bytes);
+        assert_eq!(
+            saved_jpg.as_deref(),
+            Some(expected_jpg.to_string_lossy().as_ref())
+        );
+        assert!(expected_jpg.is_file());
+    }
+
+    #[test]
+    fn extract_wa_media_prefers_valid_existing_full_cache_over_thumbnail() {
+        let aid = 9_999_882;
+        let wa_id = "TEST_FULL_PREF_01";
+        let full_path = media_cache_path(aid, wa_id, "jpg", false);
+        if let Some(parent) = full_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let jpg_bytes = sample_encoded_image(image::ImageFormat::Jpeg);
+        std::fs::write(&full_path, &jpg_bytes).expect("write test full cache");
+        let _guard_full = CleanupTestFile(full_path.clone());
+
+        let thumb_bytes = sample_encoded_image(image::ImageFormat::Png);
+        let thumb_path = media_cache_path(aid, "TEST_THUMB_FALLBACK_01", "png", true);
+        let _guard_thumb = CleanupTestFile(thumb_path.clone());
+
+        let mut im = wa::message::ImageMessage::default();
+        im.mimetype = Some("image/jpeg".to_owned());
+        im.direct_path = Some("/v/t62.7118-24/abc".to_owned());
+        im.media_key = Some(vec![1u8; 32]);
+        im.file_sha256 = Some(vec![2u8; 32]);
+        im.file_enc_sha256 = Some(vec![3u8; 32]);
+        im.file_length = Some(jpg_bytes.len() as u64);
+        im.jpeg_thumbnail = Some(thumb_bytes);
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(im);
+
+        let extracted_full = extract_wa_media(aid, wa_id, &msg);
+        assert_eq!(
+            extracted_full.media_path.as_deref(),
+            Some(full_path.to_string_lossy().as_ref())
+        );
+        assert!(matches!(
+            extracted_full.media_spec.as_ref().map(|s| s.kind),
+            Some(MediaKind::Image)
+        ));
+
+        let extracted_thumb = extract_wa_media(aid, "TEST_THUMB_FALLBACK_01", &msg);
+        assert_eq!(
+            extracted_thumb.media_path.as_deref(),
+            Some(thumb_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn normalize_direct_path_extracts_path_from_direct_path_and_full_url() {
+        let rel = "/v/t62.7118-24/12345_abc".to_owned();
+        let no_slash = "v/t62.7118-24/12345_abc".to_owned();
+        let empty = "   ".to_owned();
+        let full_url = "https://mmg.whatsapp.net/v/t62.7118-24/98765_def?ccb=11-4&oh=xyz".to_owned();
+        let bare_host = "https://mmg.whatsapp.net/".to_owned();
+
+        assert_eq!(normalize_direct_path(Some(&rel), None).as_deref(), Some("/v/t62.7118-24/12345_abc"));
+        assert_eq!(
+            normalize_direct_path(Some(&no_slash), None).as_deref(),
+            Some("/v/t62.7118-24/12345_abc")
+        );
+        assert_eq!(
+            normalize_direct_path(Some(&empty), Some(&full_url)).as_deref(),
+            Some("/v/t62.7118-24/98765_def?ccb=11-4&oh=xyz")
+        );
+        assert_eq!(
+            normalize_direct_path(None, Some(&full_url)).as_deref(),
+            Some("/v/t62.7118-24/98765_def?ccb=11-4&oh=xyz")
+        );
+        assert_eq!(normalize_direct_path(Some(&empty), Some(&bare_host)), None);
+        assert_eq!(normalize_direct_path(None, None), None);
+    }
+
+    #[test]
+    fn full_history_sync_config_and_message_retention_keep_entire_history() {
+        let cfg = full_history_sync_config();
+        assert_eq!(cfg.full_sync_days_limit, Some(3650));
+        assert_eq!(cfg.on_demand_ready, Some(true));
+        assert_eq!(cfg.complete_on_demand_ready, Some(true));
+        assert_eq!(cfg.support_group_history, Some(true));
+
+        let ov = DevicePropsOverride::new()
+            .with_require_full_sync(true)
+            .with_history_sync_config(cfg);
+        assert_eq!(ov.require_full_sync, Some(true));
+        assert!(ov.history_sync_config.is_some());
+
+        // Ensure >80 messages delivered in a HistorySync batch are all retained in chronological order.
+        let mut msgs: Vec<LiveMessageData> = (0..150_i64)
+            .rev()
+            .map(|i| LiveMessageData {
+                wa_id: format!("WID_{i}"),
+                sender: "Alice".to_owned(),
+                sender_jid: None,
+                sender_alt_jid: None,
+                outgoing: i % 2 == 0,
+                timestamp_secs: 1_700_000_000 + i * 60,
+                time_label: "12:00".to_owned(),
+                body: format!("msg {i}"),
+                status: DeliveryStatus::Delivered,
+                media_caption: None,
+                media_path: None,
+                media_spec: None,
+                attachment: None,
+                voice_note: None,
+                reply_to: None,
+                location: None,
+                contact_card: None,
+                poll: None,
+                delivered_by: Vec::new(),
+                read_by: Vec::new(),
+                played_by: Vec::new(),
+                delivered_at: HashMap::new(),
+                read_at: HashMap::new(),
+                played_at: HashMap::new(),
+                reactions: Vec::new(),
+            })
+            .collect();
+        finalize_history_sync_messages(&mut msgs);
+        assert_eq!(msgs.len(), 150);
+        assert_eq!(msgs.first().map(|m| m.wa_id.as_str()), Some("WID_0"));
+        assert_eq!(msgs.last().map(|m| m.wa_id.as_str()), Some("WID_149"));
     }
 }

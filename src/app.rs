@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -80,6 +80,26 @@ pub struct PhoneDialogState {
     pub initial_message: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct SyncedContactEntry {
+    pub account_id: u64,
+    pub jid: String,
+    pub name: String,
+    pub phone: String,
+    pub existing_chat_id: Option<u64>,
+    pub avatar_seed: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HistoryFetchState {
+    pub inflight_since: Option<Instant>,
+    pub last_attempt_at: Option<Instant>,
+    pub prev_msg_count: usize,
+    pub auto_continue: bool,
+    pub exhausted: bool,
+    pub pages_loaded: u32,
+}
+
 pub const ACCOUNT_SWATCHES: &[[u8; 3]] = &[
     [0x22, 0xc5, 0x5e], // WhatsApp green
     [0x62, 0x64, 0xa7], // Teams indigo
@@ -125,6 +145,8 @@ pub struct LightboxGalleryItem {
     pub is_sticker: bool,
     pub wa_id: Option<String>,
     pub spec: Option<MediaDownloadSpec>,
+    pub outgoing: bool,
+    pub sender_jid: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +365,8 @@ pub struct ObsidianApp {
     pub mobile_edge_swipe_start: Option<egui::Pos2>,
     pub dragging_account_id: Option<u64>,
     pub dragging_account_start_y: f32,
+    pub dragging_favorite: Option<(u64, u64)>,
+    pub dragging_favorite_start_x: f32,
 
     // v2.0 features: split screen, polls, location, stickers, group admin, status, encrypted backups, AI helpers
     pub split_pane: Option<(u64, u64)>,
@@ -376,6 +400,11 @@ pub struct ObsidianApp {
     pub group_edit_desc_input: String,
     pub group_add_member_input: String,
     pub requested_group_names: HashSet<(u64, String)>,
+    pub history_fetch_meta: HashMap<(u64, String), HistoryFetchState>,
+    pub full_history_queue: VecDeque<(u64, u64)>,
+    pub contacts_sync_inflight: HashSet<u64>,
+    pub phone_dialog_tab: u8,
+    pub contacts_search: String,
     pub server_read_receipts: HashMap<u64, bool>,
     pub server_read_receipt_sync_sent: HashSet<u64>,
     pub server_last_seen: HashMap<u64, bool>,
@@ -425,7 +454,9 @@ pub struct ObsidianApp {
     pub conv_sender_cache: Option<SenderDisplayCache>,
     img_req_tx: Option<std::sync::mpsc::Sender<ImageDecodeJob>>,
     img_res_rx: Option<std::sync::mpsc::Receiver<DecodedImageResult>>,
-    img_inflight: HashSet<(bool, String)>,
+    pub img_inflight: HashSet<(bool, String)>,
+    pub media_auto_inflight: HashSet<(u64, String)>,
+    pub media_auto_failed_at: HashMap<(u64, String), Instant>,
 
     // Cached theme/zoom so we don't rebuild egui visuals on every frame
     pub last_applied_palette_key: Option<(
@@ -766,6 +797,8 @@ impl ObsidianApp {
             mobile_edge_swipe_start: None,
             dragging_account_id: None,
             dragging_account_start_y: 0.0,
+            dragging_favorite: None,
+            dragging_favorite_start_x: 0.0,
 
             split_pane: None,
             split_pane_draft: String::new(),
@@ -798,6 +831,11 @@ impl ObsidianApp {
             group_edit_desc_input: String::new(),
             group_add_member_input: String::new(),
             requested_group_names: HashSet::new(),
+            history_fetch_meta: HashMap::new(),
+            full_history_queue: VecDeque::new(),
+            contacts_sync_inflight: HashSet::new(),
+            phone_dialog_tab: 0,
+            contacts_search: String::new(),
             server_read_receipts: HashMap::new(),
             server_read_receipt_sync_sent: HashSet::new(),
             server_last_seen: HashMap::new(),
@@ -849,6 +887,8 @@ impl ObsidianApp {
             img_req_tx,
             img_res_rx,
             img_inflight: HashSet::new(),
+            media_auto_inflight: HashSet::new(),
+            media_auto_failed_at: HashMap::new(),
             last_applied_palette_key: None,
             last_applied_zoom: 0.0,
             save_tx,
@@ -997,6 +1037,10 @@ impl ObsidianApp {
                     }
                 }
             }
+        }
+
+        if app.settings.unified_chat && app.focus_unified_chat_if_needed() {
+            app.dirty = true;
         }
 
         // Auto-go-live on normal launch (skipped during automated `--screenshot`):
@@ -1199,6 +1243,10 @@ impl ObsidianApp {
             .retain(|(aid, _)| *aid != account_id);
         self.history_repair_inflight
             .retain(|(aid, _)| *aid != account_id);
+        self.history_fetch_meta
+            .retain(|(aid, _), _| *aid != account_id);
+        self.full_history_queue.retain(|(aid, _)| *aid != account_id);
+        self.contacts_sync_inflight.remove(&account_id);
         self.missed_recovery_done.remove(&account_id);
         let avatar_prefix = format!("acc_{account_id}_");
         self.avatar_textures
@@ -1207,6 +1255,10 @@ impl ObsidianApp {
         self.media_textures
             .retain(|k, _| !k.contains(&avatar_prefix));
         self.media_lru.retain(|k, _| !k.contains(&avatar_prefix));
+        self.media_auto_inflight
+            .retain(|(aid, _)| *aid != account_id);
+        self.media_auto_failed_at
+            .retain(|(aid, _), _| *aid != account_id);
         if self
             .lightbox_image
             .as_ref()
@@ -1420,6 +1472,9 @@ impl ObsidianApp {
                             if self.link_modal_account_id == Some(account_id) {
                                 self.link_modal_account_id = None;
                             }
+                            self.contacts_sync_inflight.insert(account_id);
+                            self.history_fetch_meta
+                                .retain(|(aid, _), _| *aid != account_id);
                             if let Some(live) = &self.live {
                                 live.send(LiveCommand::SyncContactsAndGroups { account_id });
                                 // Also enrich any already-persisted chats on reconnect
@@ -1502,6 +1557,17 @@ impl ObsidianApp {
                     if is_logged_out {
                         self.clear_account_session_data(account_id);
                     } else if just_connected {
+                        self.media_auto_failed_at
+                            .retain(|(aid, _), _| *aid != account_id);
+                        if let Some(active_cid) = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == account_id)
+                            .and_then(|a| a.active_chat_id)
+                        {
+                            self.preload_chat_media(account_id, active_cid);
+                        }
+                        self.queue_all_chats_history_sync(account_id);
                         // Automatically recover any messages decrypted into the SQLite session
                         // store during the last 72h that didn't finish flushing to state.json.
                         self.request_missed_message_recovery(account_id, None, false);
@@ -2164,11 +2230,19 @@ impl ObsidianApp {
                     filename,
                     size_bytes,
                     auto_play_voice,
+                    refreshed_direct_path,
                 } => {
+                    self.media_auto_inflight
+                        .remove(&(account_id, wa_id.clone()));
+                    self.media_auto_failed_at
+                        .remove(&(account_id, wa_id.clone()));
                     let path_str = local_path.to_string_lossy().into_owned();
                     self.media_textures.remove(&path_str);
                     self.media_lru.remove(&path_str);
+                    self.img_inflight.remove(&(false, path_str.clone()));
                     let mut voice_msg_id: Option<u64> = None;
+                    let mut old_media_path: Option<String> = None;
+                    let mut updated_msg_id: Option<u64> = None;
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let Some(chat) = acc.chats.iter_mut().find(|c| {
                             chat_matches_jid(c, &chat_jid, None, &acc.lid_pn_map)
@@ -2181,7 +2255,16 @@ impl ObsidianApp {
                                 .iter_mut()
                                 .find(|m| m.wa_id.as_deref() == Some(wa_id.as_str()))
                             {
+                                if m.media_path.as_deref() != Some(path_str.as_str()) {
+                                    old_media_path = m.media_path.clone();
+                                }
+                                updated_msg_id = Some(m.id);
                                 m.media_path = Some(path_str.clone());
+                                if let Some(ref fresh_dp) = refreshed_direct_path {
+                                    if let Some(ref mut spec) = m.media_spec {
+                                        spec.direct_path = fresh_dp.clone();
+                                    }
+                                }
                                 if m.media_caption.as_deref() == Some("Sticker")
                                     && !acc.saved_stickers.contains(&path_str)
                                 {
@@ -2196,6 +2279,14 @@ impl ObsidianApp {
                                 self.dirty = true;
                             }
                         }
+                    }
+                    if let Some(old_p) = old_media_path {
+                        self.media_textures.remove(&old_p);
+                        self.media_lru.remove(&old_p);
+                        self.img_inflight.remove(&(false, old_p));
+                    }
+                    if let Some(mid) = updated_msg_id {
+                        self.conv_row_heights.remove(&mid);
                     }
                     if let Some(dl_path) = saved_download_path {
                         self.record_download_at(&filename, size_bytes, &dl_path.to_string_lossy());
@@ -2221,18 +2312,25 @@ impl ObsidianApp {
                     account_id,
                     wa_id,
                     error,
+                    silent,
                 } => {
+                    self.media_auto_inflight
+                        .remove(&(account_id, wa_id.clone()));
+                    self.media_auto_failed_at
+                        .insert((account_id, wa_id.clone()), Instant::now());
                     self.log(
                         "WARN",
                         format!(
                             "Media download failed ({wa_id}) on account #{account_id}: {error}"
                         ),
                     );
-                    self.push_toast(
-                        "Media Download Failed",
-                        error,
-                        format!("Account #{account_id}"),
-                    );
+                    if !silent {
+                        self.push_toast(
+                            "Media Download Failed",
+                            error,
+                            format!("Account #{account_id}"),
+                        );
+                    }
                 }
                 LiveEvent::PollCreated {
                     account_id,
@@ -2511,6 +2609,44 @@ impl ObsidianApp {
                         }
                     }
                 }
+                LiveEvent::ContactsSyncComplete { account_id, synced } => {
+                    self.contacts_sync_inflight.remove(&account_id);
+                    let count = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == account_id)
+                        .map(|a| collect_synced_contacts(a).len())
+                        .unwrap_or(0);
+                    self.log(
+                        "INFO",
+                        format!(
+                            "Contact sync {} on account #{account_id} ({count} contacts ready).",
+                            if synced { "finished" } else { "completed" }
+                        ),
+                    );
+                }
+                LiveEvent::HistoryFetchResult {
+                    account_id,
+                    chat_jid,
+                    ok,
+                    error,
+                } => {
+                    if !ok {
+                        if let Some(st) = self
+                            .history_fetch_meta
+                            .get_mut(&(account_id, chat_jid.clone()))
+                        {
+                            st.inflight_since = None;
+                            st.auto_continue = false;
+                        }
+                        if let Some(err) = error {
+                            self.log(
+                                "WARN",
+                                format!("History request for {chat_jid} (#{account_id}): {err}"),
+                            );
+                        }
+                    }
+                }
                 LiveEvent::Log { level, message } => {
                     self.log(level, message);
                 }
@@ -2566,7 +2702,11 @@ impl ObsidianApp {
             acc.live_synced = true;
         }
 
+        let mut batch_outcomes: Vec<(String, Option<String>, Option<String>, u64, usize)> =
+            Vec::new();
         for item in batch {
+            let item_jid_key = item.jid.clone();
+            let item_alt_key = item.alt_jid.clone();
             if let Some(alt) = &item.alt_jid {
                 record_lid_pn_pair(&mut acc.lid_pn_map, &item.jid, alt, false);
             }
@@ -2582,11 +2722,14 @@ impl ObsidianApp {
                 item.name.clone()
             };
 
+            let mut added_count: usize = 0;
+            let mut matched_chat_wa_jid: Option<String> = None;
             let chat_id = if let Some(existing) = acc
                 .chats
                 .iter_mut()
                 .find(|c| chat_matches_jid(c, &item.jid, item.alt_jid.as_deref(), &acc.lid_pn_map))
             {
+                matched_chat_wa_jid = existing.wa_jid.clone();
                 if !resolved_name.is_empty() && !resolved_name.starts_with('+') {
                     existing.name = resolved_name.clone();
                     existing.initials = make_initials(&resolved_name);
@@ -2664,10 +2807,22 @@ impl ObsidianApp {
                             if prev.reactions.is_empty() && !lm.reactions.is_empty() {
                                 prev.reactions = lm.reactions;
                             }
+                            if backfill_and_invalidate_media(
+                                prev,
+                                lm.media_spec.as_ref(),
+                                lm.media_path.as_ref(),
+                                &mut self.media_textures,
+                                &mut self.media_lru,
+                                &mut self.img_inflight,
+                                &mut self.conv_row_heights,
+                            ) {
+                                self.dirty = true;
+                            }
                             continue;
                         }
                     }
                     added_any = true;
+                    added_count += 1;
                     let mut reply_to = lm.reply_to;
                     if let Some(qr) = reply_to.as_mut() {
                         if let Some(resolved) = resolve_saved_name(
@@ -2812,6 +2967,7 @@ impl ObsidianApp {
                 }
                 messages.sort_by_key(|m| m.timestamp_secs);
                 rebuild_date_headers(&mut messages);
+                added_count = messages.len();
                 let last_ts = item
                     .last_timestamp_secs
                     .max(messages.last().map(|m| m.timestamp_secs).unwrap_or(0));
@@ -2877,12 +3033,29 @@ impl ObsidianApp {
             if acc.active_chat_id.is_none() {
                 acc.active_chat_id = Some(chat_id);
             }
+            batch_outcomes.push((
+                item_jid_key,
+                item_alt_key,
+                matched_chat_wa_jid,
+                chat_id,
+                added_count,
+            ));
         }
         // Heal any duplicate LID/PN chats and keep conversations sorted with newest activity first
         merge_duplicate_chats(acc);
         acc.chats
             .sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
         self.dirty = true;
+
+        let chats_to_continue = resolve_history_fetch_outcomes(
+            &mut self.history_fetch_meta,
+            account_id,
+            batch_outcomes,
+        );
+        for (aid, cid) in chats_to_continue {
+            let _ = self.request_chat_older_history(aid, cid, true, false);
+        }
+        self.pump_full_history_sync();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3037,13 +3210,25 @@ impl ObsidianApp {
             if !assign_chat_alt_jid(chat, alt_jid.as_deref(), &acc.lid_pn_map) {
                 assign_chat_alt_jid(chat, Some(chat_jid.as_str()), &acc.lid_pn_map);
             }
-            if !lm.wa_id.is_empty()
-                && chat
+            if !lm.wa_id.is_empty() {
+                if let Some(prev) = chat
                     .messages
-                    .iter()
-                    .any(|m| m.wa_id.as_deref() == Some(lm.wa_id.as_str()))
-            {
-                return;
+                    .iter_mut()
+                    .find(|m| m.wa_id.as_deref() == Some(lm.wa_id.as_str()))
+                {
+                    if backfill_and_invalidate_media(
+                        prev,
+                        lm.media_spec.as_ref(),
+                        lm.media_path.as_ref(),
+                        &mut self.media_textures,
+                        &mut self.media_lru,
+                        &mut self.img_inflight,
+                        &mut self.conv_row_heights,
+                    ) {
+                        self.dirty = true;
+                    }
+                    return;
+                }
             }
             let buffered_receipts = if lm.outgoing && !lm.wa_id.is_empty() {
                 self.pending_receipts
@@ -3055,6 +3240,9 @@ impl ObsidianApp {
             let expected_others = group_expected_others(chat);
             // Deduplicate our own outgoing echo if it arrives before MessageSent populated wa_id
             if lm.outgoing {
+                let ts = lm.timestamp_secs;
+                let media_spec = lm.media_spec.clone();
+                let media_path = lm.media_path.clone();
                 if let Some(local_dup) = chat.messages.iter_mut().rev().take(6).find(|m| {
                     let kind_matches = if lm.voice_note.is_some() {
                         m.voice_note.is_some()
@@ -3070,28 +3258,24 @@ impl ObsidianApp {
                     m.outgoing
                         && m.wa_id.is_none()
                         && kind_matches
-                        && (lm.timestamp_secs - m.timestamp_secs).abs() <= 120
+                        && (ts - m.timestamp_secs).abs() <= 120
                 }) {
-                    local_dup.wa_id = Some(lm.wa_id);
-                    local_dup.status = local_dup.status.advance(DeliveryStatus::Sent);
-                    if let Some(list) = buffered_receipts {
-                        for (aj, aa, st, ts) in list {
-                            apply_receipt_to_message(
-                                local_dup,
-                                is_group_chat,
-                                expected_others,
-                                &my_digits,
-                                aj.as_deref(),
-                                aa.as_deref(),
-                                &acc.lid_pn_map,
-                                st,
-                                ts,
-                            );
-                        }
-                    }
-                    if lm.timestamp_secs > 0 {
-                        local_dup.timestamp_secs = lm.timestamp_secs;
-                    }
+                    apply_outgoing_echo_metadata(
+                        local_dup,
+                        &lm.wa_id,
+                        ts,
+                        buffered_receipts,
+                        is_group_chat,
+                        expected_others,
+                        &my_digits,
+                        &acc.lid_pn_map,
+                        media_spec.as_ref(),
+                        media_path.as_ref(),
+                        &mut self.media_textures,
+                        &mut self.media_lru,
+                        &mut self.img_inflight,
+                        &mut self.conv_row_heights,
+                    );
                     self.dirty = true;
                     return;
                 }
@@ -3557,6 +3741,14 @@ impl ObsidianApp {
         self.media_textures
             .retain(|k, _| !k.contains(&avatar_prefix));
         self.media_lru.retain(|k, _| !k.contains(&avatar_prefix));
+        self.media_auto_inflight
+            .retain(|(aid, _)| *aid != id);
+        self.media_auto_failed_at
+            .retain(|(aid, _), _| *aid != id);
+        self.history_fetch_meta
+            .retain(|(aid, _), _| *aid != id);
+        self.full_history_queue.retain(|(aid, _)| *aid != id);
+        self.contacts_sync_inflight.remove(&id);
 
         self.link_statuses.remove(&id);
         self.sync_progress.remove(&id);
@@ -3696,16 +3888,21 @@ impl ObsidianApp {
                 let m = c.messages.iter().find(|m| m.id == msg_id)?;
                 let is_video = is_message_video(m);
                 let path = m.media_path.as_deref().unwrap_or("");
-                if !is_video && (path.is_empty() || path.contains("_thumb_")) {
+                let failed_tex =
+                    !path.is_empty() && matches!(self.media_textures.get(path), Some(None));
+                let missing_file = path.is_empty() || !std::path::Path::new(path).is_file();
+                if !is_video && (missing_file || failed_tex || path.contains("_thumb_")) {
                     if let (Some(wid), Some(spec)) = (m.wa_id.clone(), m.media_spec.clone()) {
-                        return Some((chat_jid, wid, spec));
+                        return Some((chat_jid, wid, spec, m.outgoing, m.sender_jid.clone()));
                     }
                 }
                 None
             });
-        if let Some((chat_jid, wid, spec)) = download_req {
+        if let Some((chat_jid, wid, spec, outgoing, sender_jid)) = download_req {
             lb.requested_wa_ids.insert(wid.clone());
-            self.request_media_download(account_id, chat_jid, wid, spec, false, false);
+            self.request_media_download(
+                account_id, chat_jid, wid, spec, false, false, outgoing, sender_jid,
+            );
         }
         self.lightbox_image = Some(lb);
     }
@@ -4573,6 +4770,24 @@ impl ObsidianApp {
         }
     }
 
+    pub fn reorder_favorite_chat(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        target_idx: usize,
+        scoped_account_id: Option<u64>,
+    ) {
+        if reorder_favorite_in_accounts(
+            &mut self.accounts,
+            account_id,
+            chat_id,
+            target_idx,
+            scoped_account_id,
+        ) {
+            self.dirty = true;
+        }
+    }
+
     pub fn mute_chat_for_account(
         &mut self,
         account_id: u64,
@@ -4968,6 +5183,110 @@ impl ObsidianApp {
         self.dirty = true;
     }
 
+    pub fn can_queue_auto_download(
+        &self,
+        account_id: u64,
+        wa_id: &str,
+        spec: &MediaDownloadSpec,
+        now: Instant,
+    ) -> bool {
+        should_queue_auto_download(
+            self.link_status(account_id).is_connected(),
+            account_id,
+            wa_id,
+            spec,
+            &self.media_auto_inflight,
+            &self.media_auto_failed_at,
+            now,
+        )
+    }
+
+    pub fn maybe_auto_download_media(
+        &mut self,
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        spec: MediaDownloadSpec,
+        outgoing: bool,
+        sender_jid: Option<String>,
+    ) -> bool {
+        if !self.can_queue_auto_download(account_id, &wa_id, &spec, Instant::now()) {
+            return false;
+        }
+        let Some(live) = &self.live else {
+            return false;
+        };
+        if !self
+            .media_auto_inflight
+            .insert((account_id, wa_id.clone()))
+        {
+            return false;
+        }
+        live.send(LiveCommand::DownloadMedia {
+            account_id,
+            chat_jid,
+            wa_id,
+            spec,
+            save_to_downloads: None,
+            auto_play_voice: false,
+            silent: true,
+            outgoing,
+            sender_jid,
+        });
+        true
+    }
+
+    pub fn preload_chat_media(&mut self, account_id: u64, chat_id: u64) {
+        if !self.link_status(account_id).is_connected() {
+            return;
+        }
+        let jobs: Vec<(String, String, MediaDownloadSpec, bool, Option<String>)> = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .map(|chat| {
+                let chat_jid = chat.wa_jid.clone().unwrap_or_default();
+                chat.messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m.voice_note.is_none() && m.attachment.is_none())
+                    .filter_map(|m| {
+                        let wid = m.wa_id.as_deref().filter(|w| !w.is_empty())?;
+                        let spec = m
+                            .media_spec
+                            .as_ref()
+                            .filter(|s| matches!(s.kind, MediaKind::Image | MediaKind::Sticker))?;
+                        let needs_dl = match m.media_path.as_deref() {
+                            None | Some("") => true,
+                            Some(p) => {
+                                p.contains("_thumb_")
+                                    || matches!(self.media_textures.get(p), Some(None))
+                                    || !std::path::Path::new(p).is_file()
+                            }
+                        };
+                        needs_dl.then(|| {
+                            (
+                                chat_jid.clone(),
+                                wid.to_owned(),
+                                spec.clone(),
+                                m.outgoing,
+                                m.sender_jid.clone(),
+                            )
+                        })
+                    })
+                    .take(10)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (chat_jid, wid, spec, outgoing, sender_jid) in jobs {
+            let _ = self.maybe_auto_download_media(
+                account_id, chat_jid, wid, spec, outgoing, sender_jid,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn request_media_download(
         &mut self,
         account_id: u64,
@@ -4976,10 +5295,16 @@ impl ObsidianApp {
         spec: MediaDownloadSpec,
         save_to_downloads: bool,
         auto_play_voice: bool,
+        outgoing: bool,
+        sender_jid: Option<String>,
     ) {
         let Some(live) = &self.live else {
             return;
         };
+        self.media_auto_failed_at
+            .remove(&(account_id, wa_id.clone()));
+        self.media_auto_inflight
+            .insert((account_id, wa_id.clone()));
         let dl_dir = if save_to_downloads {
             let raw = self.settings.download_folder.trim();
             let expanded = if let Some(rest) = raw.strip_prefix("~/") {
@@ -5001,6 +5326,9 @@ impl ObsidianApp {
             spec,
             save_to_downloads: dl_dir,
             auto_play_voice,
+            silent: false,
+            outgoing,
+            sender_jid,
         });
     }
 
@@ -5027,10 +5355,12 @@ impl ObsidianApp {
                         m.wa_id.clone(),
                         m.media_path.clone(),
                         m.media_spec.clone(),
+                        m.outgoing,
+                        m.sender_jid.clone(),
                     )
                 })
             });
-        let Some((chat_jid, wa_id, media_path, media_spec)) = found else {
+        let Some((chat_jid, wa_id, media_path, media_spec, outgoing, sender_jid)) = found else {
             return;
         };
         if let Some(path_str) = media_path {
@@ -5048,7 +5378,9 @@ impl ObsidianApp {
                 "Downloading audio from WhatsApp…",
                 "Audio",
             );
-            self.request_media_download(account_id, chat_jid, wid, spec, false, true);
+            self.request_media_download(
+                account_id, chat_jid, wid, spec, false, true, outgoing, sender_jid,
+            );
         } else {
             self.playing_voice_id = Some(msg_id);
             self.voice_progress = 0.0;
@@ -5074,10 +5406,13 @@ impl ObsidianApp {
                         m.media_path.clone(),
                         m.media_spec.clone(),
                         m.voice_note.as_ref().map(|v| v.duration_secs).unwrap_or(12),
+                        m.outgoing,
+                        m.sender_jid.clone(),
                     )
                 })
             });
-        let Some((chat_jid, wa_id, media_path, media_spec, dur_secs)) = found else {
+        let Some((chat_jid, wa_id, media_path, media_spec, dur_secs, outgoing, sender_jid)) = found
+        else {
             return;
         };
         if let Some(path_str) = media_path {
@@ -5096,7 +5431,9 @@ impl ObsidianApp {
                 "Downloading audio from WhatsApp…",
                 "Audio",
             );
-            self.request_media_download(account_id, chat_jid, wid, spec, false, true);
+            self.request_media_download(
+                account_id, chat_jid, wid, spec, false, true, outgoing, sender_jid,
+            );
         } else {
             self.playing_voice_id = Some(msg_id);
             self.voice_progress = frac;
@@ -5482,6 +5819,7 @@ impl ObsidianApp {
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
         self.window_focused =
             ctx.input(|i| i.focused) || crate::android_bridge::is_native_composer_window_focused();
+        self.pump_full_history_sync();
 
         // 0. Drain decoded avatar & media images from background worker (paced GPU uploads)
         let max_uploads = if cfg!(target_os = "android") { 4 } else { 8 };
@@ -6874,6 +7212,284 @@ impl ObsidianApp {
         if chat_changed || had_unread {
             self.dirty = true;
         }
+        self.preload_chat_media(account_id, chat_id);
+        let should_fetch_older = is_connected
+            && self
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                .is_some_and(|c| c.wa_jid.is_some() && !c.messages.is_empty() && c.messages.len() < 150);
+        if should_fetch_older {
+            let _ = self.request_chat_older_history(account_id, chat_id, false, false);
+        }
+    }
+
+    pub fn request_contacts_sync(&mut self, account_id: u64, show_toast: bool) {
+        if !self.link_status(account_id).is_connected() {
+            if show_toast {
+                self.push_toast(
+                    "Not Connected",
+                    "Connect your WhatsApp account first to sync contacts.",
+                    "Contacts",
+                );
+            }
+            return;
+        }
+        let Some(live) = &self.live else {
+            return;
+        };
+        self.contacts_sync_inflight.insert(account_id);
+        live.send(LiveCommand::SyncContactsAndGroups { account_id });
+        if show_toast {
+            self.push_toast(
+                "Syncing Contacts",
+                "Loading full contact list from your phone…",
+                "Contacts",
+            );
+        }
+    }
+
+    pub fn open_or_start_chat_with_contact(
+        &mut self,
+        account_id: u64,
+        jid: &str,
+        display_name: &str,
+    ) {
+        self.active_account_id = account_id;
+        self.set_view(MainView::Chats);
+        self.mobile_tab = MobileTab::Inbox;
+        let existing_id = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|acc| {
+                acc.chats
+                    .iter()
+                    .find(|c| chat_matches_jid(c, jid, None, &acc.lid_pn_map))
+                    .map(|c| c.id)
+            });
+        if let Some(cid) = existing_id {
+            self.select_chat(cid);
+            return;
+        }
+        let new_chat_id = self.alloc_id();
+        let phone = crate::live::friendly_jid_name(jid);
+        let name = if display_name.trim().is_empty() {
+            if phone.is_empty() {
+                jid.to_owned()
+            } else {
+                phone.clone()
+            }
+        } else {
+            display_name.trim().to_owned()
+        };
+        let initials = make_initials(&name);
+        let seed = hash_seed(jid);
+        let now_secs = chrono::Utc::now().timestamp();
+        let time = now_hhmm();
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.chats.insert(
+                0,
+                Chat {
+                    id: new_chat_id,
+                    wa_jid: Some(jid.to_owned()),
+                    alt_jid: None,
+                    name,
+                    nickname: None,
+                    initials,
+                    phone,
+                    subtitle: "WhatsApp".to_owned(),
+                    about: None,
+                    presence_text: None,
+                    participant_count: None,
+                    participants: Vec::new(),
+                    participant_entries: Vec::new(),
+                    avatar_path: None,
+                    is_business: false,
+                    is_group: false,
+                    pinned: false,
+                    muted: false,
+                    muted_until_secs: None,
+                    archived: false,
+                    favorite: false,
+                    favorite_order: 0,
+                    notes: String::new(),
+                    folders: Vec::new(),
+                    pinned_message_id: None,
+                    custom_wallpaper_path: None,
+                    disappearing_secs: 0,
+                    notify_sound: None,
+                    read_receipt_mode: crate::model::ReadReceiptMode::Default,
+                    unread_count: 0,
+                    typing_text: None,
+                    avatar_seed: seed,
+                    last_timestamp_secs: now_secs,
+                    last_time: time,
+                    messages: Vec::new(),
+                    draft: String::new(),
+                },
+            );
+            self.dirty = true;
+        }
+        self.select_chat(new_chat_id);
+    }
+
+    pub fn request_chat_older_history(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        auto_continue: bool,
+        force: bool,
+    ) -> bool {
+        if !self.link_status(account_id).is_connected() {
+            return false;
+        }
+        let Some(live) = &self.live else {
+            return false;
+        };
+        let req = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|acc| acc.chats.iter().find(|c| c.id == chat_id))
+            .and_then(|chat| {
+                let chat_jid = chat.wa_jid.clone()?;
+                let anchor = chat
+                    .messages
+                    .iter()
+                    .find(|m| m.wa_id.as_deref().is_some_and(|id| !id.is_empty()))?;
+                let anchor_id = anchor.wa_id.clone()?;
+                let ts_ms = (anchor.timestamp_secs.max(1)) * 1000;
+                Some((chat_jid, anchor_id, anchor.outgoing, ts_ms, chat.messages.len()))
+            });
+        let Some((chat_jid, anchor_msg_id, anchor_from_me, anchor_timestamp_ms, msg_count)) = req
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        {
+            let entry = self
+                .history_fetch_meta
+                .entry((account_id, chat_jid.clone()))
+                .or_default();
+            if !can_start_history_fetch(entry, force, now) {
+                return false;
+            }
+            entry.inflight_since = Some(now);
+            entry.last_attempt_at = Some(now);
+            entry.prev_msg_count = msg_count;
+            entry.auto_continue = entry.auto_continue || auto_continue;
+            if force {
+                entry.exhausted = false;
+            }
+        }
+        live.send(LiveCommand::FetchHistory {
+            account_id,
+            chat_jid,
+            anchor_msg_id,
+            anchor_from_me,
+            anchor_timestamp_ms,
+            count: 100,
+        });
+        true
+    }
+
+    pub fn queue_all_chats_history_sync(&mut self, account_id: u64) {
+        if !self.link_status(account_id).is_connected() {
+            return;
+        }
+        let chat_ids: Vec<u64> = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|acc| {
+                let mut list: Vec<u64> = Vec::new();
+                if let Some(active_cid) = acc.active_chat_id {
+                    if acc.chats.iter().any(|c| {
+                        c.id == active_cid
+                            && c.wa_jid.is_some()
+                            && c.messages
+                                .iter()
+                                .any(|m| m.wa_id.as_deref().is_some_and(|w| !w.is_empty()))
+                    }) {
+                        list.push(active_cid);
+                    }
+                }
+                for c in &acc.chats {
+                    if !list.contains(&c.id)
+                        && c.wa_jid.is_some()
+                        && c.messages
+                            .iter()
+                            .any(|m| m.wa_id.as_deref().is_some_and(|w| !w.is_empty()))
+                    {
+                        list.push(c.id);
+                    }
+                }
+                list
+            })
+            .unwrap_or_default();
+        for cid in chat_ids {
+            if !self.full_history_queue.contains(&(account_id, cid)) {
+                self.full_history_queue.push_back((account_id, cid));
+            }
+        }
+        self.pump_full_history_sync();
+    }
+
+    pub fn start_full_phone_sync(&mut self, account_id: u64, show_toast: bool) {
+        if !self.link_status(account_id).is_connected() {
+            if show_toast {
+                self.push_toast(
+                    "Not Connected",
+                    "Link and connect WhatsApp first to sync your phone contacts and history.",
+                    "Sync",
+                );
+            }
+            return;
+        }
+        self.request_contacts_sync(account_id, false);
+        if show_toast {
+            for ((aid, _), st) in &mut self.history_fetch_meta {
+                if *aid == account_id {
+                    st.exhausted = false;
+                }
+            }
+        }
+        self.queue_all_chats_history_sync(account_id);
+        if show_toast {
+            self.push_toast(
+                "Syncing Phone Contacts & History",
+                "Loading your full contact list and older message history from your phone…",
+                "Sync",
+            );
+        }
+    }
+
+    pub fn pump_full_history_sync(&mut self) {
+        let now = Instant::now();
+        for st in self.history_fetch_meta.values_mut() {
+            if let Some(started) = st.inflight_since {
+                if now.duration_since(started) >= Duration::from_secs(18) {
+                    st.inflight_since = None;
+                    st.auto_continue = false;
+                    st.exhausted = true;
+                }
+            }
+        }
+        let mut active_inflight = self
+            .history_fetch_meta
+            .values()
+            .filter(|s| s.inflight_since.is_some())
+            .count();
+        while active_inflight < 2 {
+            let Some((acc_id, cid)) = self.full_history_queue.pop_front() else {
+                break;
+            };
+            if self.request_chat_older_history(acc_id, cid, true, false) {
+                active_inflight += 1;
+            }
+        }
     }
 
     /// Toggles distraction-free Focus Mode (hides Rail + Chat List and restores them cleanly).
@@ -6906,37 +7522,23 @@ impl ObsidianApp {
         self.dirty = true;
     }
 
+    /// Switches `active_account_id` and `active_chat_id` to an active WhatsApp chat
+    /// when the current selection is missing, disabled, a web app, logged out, or has no active chats.
+    pub fn focus_unified_chat_if_needed(&mut self) -> bool {
+        focus_unified_chat_in_accounts(
+            &mut self.accounts,
+            &mut self.active_account_id,
+            &self.link_statuses,
+        )
+    }
+
     /// Activates the all-in-one Unified Inbox and focuses an active WhatsApp conversation
     /// when the currently selected profile is a web app or has no active chats.
     pub fn open_unified_inbox(&mut self) {
         self.set_unified_chat(true);
         self.view = MainView::Chats;
         self.settings.show_chat_sidebar = true;
-        let active_needs_wa_focus = self
-            .accounts
-            .iter()
-            .find(|a| a.id == self.active_account_id)
-            .is_none_or(|a| {
-                !a.enabled
-                    || a.provider.is_web_app()
-                    || a.chats.iter().all(|c| c.archived)
-                    || matches!(self.link_status(a.id), LiveLinkStatus::LoggedOut)
-            });
-        if active_needs_wa_focus {
-            if let Some((target_acc_id, top_chat_id)) =
-                pick_unified_focus_account(&self.accounts, &self.link_statuses)
-            {
-                self.active_account_id = target_acc_id;
-                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == target_acc_id) {
-                    let valid_active = acc
-                        .active_chat_id
-                        .is_some_and(|cid| acc.chats.iter().any(|c| c.id == cid && !c.archived));
-                    if !valid_active {
-                        acc.active_chat_id = top_chat_id;
-                    }
-                }
-            }
-        }
+        let _ = self.focus_unified_chat_if_needed();
         self.dirty = true;
     }
 
@@ -8923,7 +9525,199 @@ pub fn swatch_index_for_provider(provider: AccountProvider) -> usize {
         })
 }
 
-fn make_initials(name: &str) -> String {
+pub fn collect_synced_contacts(acc: &Account) -> Vec<SyncedContactEntry> {
+    let mut by_jid: HashMap<String, (String, Option<u64>)> = HashMap::new();
+    let canonical_dm_jid = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == "me"
+            || trimmed == "status@broadcast"
+            || trimmed.ends_with("@g.us")
+            || trimmed.ends_with("@newsletter")
+            || trimmed.ends_with("@broadcast")
+        {
+            return None;
+        }
+        let norm = normalize_jid_key(trimmed);
+        if norm.ends_with("@lid") {
+            if let Some(mapped) = acc.lid_pn_map.get(&norm) {
+                if mapped.ends_with("@s.whatsapp.net") {
+                    return Some(normalize_jid_key(mapped));
+                }
+            }
+        }
+        Some(norm)
+    };
+    let upsert_name = |by_jid: &mut HashMap<String, (String, Option<u64>)>,
+                       jid: String,
+                       candidate: String,
+                       chat_id: Option<u64>| {
+        let cand_clean = candidate.trim().to_owned();
+        by_jid
+            .entry(jid)
+            .and_modify(|(existing_name, existing_cid)| {
+                if existing_cid.is_none() {
+                    *existing_cid = chat_id;
+                }
+                let cur_raw = existing_name.is_empty() || looks_like_raw_number(existing_name);
+                let new_good = !cand_clean.is_empty() && !looks_like_raw_number(&cand_clean);
+                if (cur_raw && !cand_clean.is_empty()) || new_good {
+                    *existing_name = cand_clean.clone();
+                }
+            })
+            .or_insert((cand_clean, chat_id));
+    };
+
+    for (raw_jid, cname) in &acc.contact_names {
+        if let Some(c_jid) = canonical_dm_jid(raw_jid) {
+            upsert_name(&mut by_jid, c_jid, cname.clone(), None);
+        }
+    }
+    for c in &acc.chats {
+        if c.is_group {
+            continue;
+        }
+        let Some(wj) = c.wa_jid.as_deref() else {
+            continue;
+        };
+        let Some(c_jid) = canonical_dm_jid(wj) else {
+            continue;
+        };
+        upsert_name(&mut by_jid, c_jid, c.display_name().to_owned(), Some(c.id));
+    }
+
+    let mut out: Vec<SyncedContactEntry> = by_jid
+        .into_iter()
+        .map(|(jid, (raw_name, mut existing_chat_id))| {
+            if existing_chat_id.is_none() {
+                existing_chat_id = acc
+                    .chats
+                    .iter()
+                    .find(|c| !c.is_group && chat_matches_jid(c, &jid, None, &acc.lid_pn_map))
+                    .map(|c| c.id);
+            }
+            let phone = crate::live::friendly_jid_name(&jid);
+            let name = if raw_name.trim().is_empty() {
+                if phone.is_empty() {
+                    jid.clone()
+                } else {
+                    phone.clone()
+                }
+            } else {
+                raw_name
+            };
+            SyncedContactEntry {
+                account_id: acc.id,
+                avatar_seed: hash_seed(&jid),
+                jid,
+                name,
+                phone,
+                existing_chat_id,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.phone.cmp(&b.phone))
+    });
+    out
+}
+
+pub fn search_synced_contacts(
+    accounts: &[Account],
+    account_filter: Option<u64>,
+    query_lower: &str,
+    excluded_chats: &HashSet<(u64, u64)>,
+    limit: usize,
+) -> Vec<SyncedContactEntry> {
+    if query_lower.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for acc in accounts {
+        if !acc.enabled || acc.provider != AccountProvider::WhatsApp {
+            continue;
+        }
+        if let Some(fid) = account_filter {
+            if acc.id != fid {
+                continue;
+            }
+        }
+        for c in collect_synced_contacts(acc) {
+            if c.existing_chat_id
+                .is_some_and(|cid| excluded_chats.contains(&(c.account_id, cid)))
+            {
+                continue;
+            }
+            if c.name.to_lowercase().contains(query_lower)
+                || c.phone.to_lowercase().contains(query_lower)
+                || c.jid.to_lowercase().contains(query_lower)
+            {
+                results.push(c);
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+    }
+    results
+}
+
+fn can_start_history_fetch(entry: &HistoryFetchState, force: bool, now: Instant) -> bool {
+    if entry
+        .inflight_since
+        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(18))
+    {
+        return false;
+    }
+    if !force
+        && (entry.exhausted
+            || entry
+                .last_attempt_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(20)))
+    {
+        return false;
+    }
+    true
+}
+
+fn resolve_history_fetch_outcomes(
+    history_fetch_meta: &mut HashMap<(u64, String), HistoryFetchState>,
+    account_id: u64,
+    batch_outcomes: Vec<(String, Option<String>, Option<String>, u64, usize)>,
+) -> Vec<(u64, u64)> {
+    let mut chats_to_continue: Vec<(u64, u64)> = Vec::new();
+    for (item_jid, item_alt, chat_wa_jid, chat_id, added_cnt) in batch_outcomes {
+        let meta_key = [Some(item_jid), item_alt, chat_wa_jid]
+            .into_iter()
+            .flatten()
+            .map(|j| (account_id, j))
+            .find(|k| history_fetch_meta.contains_key(k));
+        if let Some(k) = meta_key {
+            if let Some(st) = history_fetch_meta.get_mut(&k) {
+                if st.inflight_since.is_some() {
+                    st.inflight_since = None;
+                    if added_cnt == 0 {
+                        st.exhausted = true;
+                        st.auto_continue = false;
+                    } else {
+                        st.pages_loaded = st.pages_loaded.saturating_add(1);
+                        st.exhausted = false;
+                        if st.auto_continue && st.pages_loaded < 200 {
+                            st.last_attempt_at = None;
+                            chats_to_continue.push((account_id, chat_id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chats_to_continue
+}
+
+pub fn make_initials(name: &str) -> String {
     let initials = name
         .split_whitespace()
         .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
@@ -9600,6 +10394,41 @@ fn refresh_group_message_senders(acc: &mut Account) {
     }
 }
 
+pub(crate) fn focus_unified_chat_in_accounts(
+    accounts: &mut [Account],
+    active_account_id: &mut u64,
+    link_statuses: &HashMap<u64, LiveLinkStatus>,
+) -> bool {
+    let active_needs_wa_focus = accounts
+        .iter()
+        .find(|a| a.id == *active_account_id)
+        .is_none_or(|a| {
+            !a.enabled
+                || a.provider.is_web_app()
+                || a.chats.iter().all(|c| c.archived)
+                || matches!(link_statuses.get(&a.id), Some(LiveLinkStatus::LoggedOut))
+        });
+    if active_needs_wa_focus {
+        if let Some((target_acc_id, top_chat_id)) =
+            pick_unified_focus_account(accounts, link_statuses)
+        {
+            let mut changed = *active_account_id != target_acc_id;
+            *active_account_id = target_acc_id;
+            if let Some(acc) = accounts.iter_mut().find(|a| a.id == target_acc_id) {
+                let valid_active = acc
+                    .active_chat_id
+                    .is_some_and(|cid| acc.chats.iter().any(|c| c.id == cid && !c.archived));
+                if !valid_active && acc.active_chat_id != top_chat_id {
+                    acc.active_chat_id = top_chat_id;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+    }
+    false
+}
+
 pub(crate) fn pick_unified_focus_account(
     accounts: &[Account],
     link_statuses: &HashMap<u64, LiveLinkStatus>,
@@ -9695,10 +10524,46 @@ pub(crate) fn move_favorite_in_accounts(
         return false;
     }
     let new_pos = (pos as isize + delta).clamp(0, items.len() as isize - 1) as usize;
-    if new_pos == pos {
+    reorder_favorite_in_accounts(accounts, account_id, chat_id, new_pos, scoped_account_id)
+}
+
+pub(crate) fn reorder_favorite_in_accounts(
+    accounts: &mut [Account],
+    account_id: u64,
+    chat_id: u64,
+    target_idx: usize,
+    scoped_account_id: Option<u64>,
+) -> bool {
+    let mut items: Vec<(u64, u64, (bool, i64, std::cmp::Reverse<i64>))> = Vec::new();
+    for acc in accounts.iter() {
+        if !acc.enabled
+            || acc.provider.is_web_app()
+            || scoped_account_id.is_some_and(|sid| acc.id != sid)
+        {
+            continue;
+        }
+        for c in &acc.chats {
+            if !c.archived && c.favorite {
+                items.push((acc.id, c.id, favorite_sort_key(c)));
+            }
+        }
+    }
+    items.sort_by_key(|item| item.2);
+    let Some(pos) = items
+        .iter()
+        .position(|&(aid, cid, _)| aid == account_id && cid == chat_id)
+    else {
+        return false;
+    };
+    if items.len() <= 1 {
         return false;
     }
-    items.swap(pos, new_pos);
+    let clamped_target = target_idx.min(items.len() - 1);
+    if clamped_target == pos {
+        return false;
+    }
+    let moved = items.remove(pos);
+    items.insert(clamped_target, moved);
     for (idx, (aid, cid, _)) in items.into_iter().enumerate() {
         if let Some(c) = accounts
             .iter_mut()
@@ -10132,6 +10997,131 @@ fn decode_circular_avatar_image(path: &str) -> Option<egui::ColorImage> {
         source_size: egui::vec2(side as f32, side as f32),
         pixels,
     })
+}
+
+fn should_queue_auto_download(
+    is_connected: bool,
+    account_id: u64,
+    wa_id: &str,
+    spec: &MediaDownloadSpec,
+    inflight: &HashSet<(u64, String)>,
+    failed_at: &HashMap<(u64, String), Instant>,
+    now: Instant,
+) -> bool {
+    if !is_connected || wa_id.is_empty() || !matches!(spec.kind, MediaKind::Image | MediaKind::Sticker)
+    {
+        return false;
+    }
+    if inflight.len() >= 10 {
+        return false;
+    }
+    if inflight.contains(&(account_id, wa_id.to_owned())) {
+        return false;
+    }
+    if let Some(ts) = failed_at.get(&(account_id, wa_id.to_owned())) {
+        if now.duration_since(*ts) < std::time::Duration::from_secs(15) {
+            return false;
+        }
+    }
+    true
+}
+
+fn backfill_message_media(
+    target: &mut Message,
+    spec: Option<&MediaDownloadSpec>,
+    path: Option<&String>,
+    stale_path_out: &mut Option<String>,
+) -> bool {
+    let mut changed = false;
+    if target.media_spec.is_none() {
+        if let Some(s) = spec {
+            target.media_spec = Some(s.clone());
+            changed = true;
+        }
+    }
+    let needs_path = target
+        .media_path
+        .as_deref()
+        .is_none_or(|p| p.is_empty() || !std::path::Path::new(p).is_file());
+    if needs_path {
+        if let Some(new_p) = path {
+            if target.media_path.as_deref() != Some(new_p.as_str()) {
+                *stale_path_out = target.media_path.clone();
+            }
+            target.media_path = Some(new_p.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backfill_and_invalidate_media(
+    target: &mut Message,
+    spec: Option<&MediaDownloadSpec>,
+    path: Option<&String>,
+    media_textures: &mut HashMap<String, Option<egui::TextureHandle>>,
+    media_lru: &mut HashMap<String, u64>,
+    img_inflight: &mut HashSet<(bool, String)>,
+    conv_row_heights: &mut HashMap<u64, f32>,
+) -> bool {
+    let mut stale_path: Option<String> = None;
+    let changed = backfill_message_media(target, spec, path, &mut stale_path);
+    if let Some(old_p) = stale_path {
+        media_textures.remove(&old_p);
+        media_lru.remove(&old_p);
+        img_inflight.remove(&(false, old_p));
+        conv_row_heights.remove(&target.id);
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_outgoing_echo_metadata(
+    local_dup: &mut Message,
+    wa_id: &str,
+    timestamp_secs: i64,
+    buffered_receipts: Option<Vec<PendingReceipt>>,
+    is_group_chat: bool,
+    expected_others: Option<usize>,
+    my_digits: &str,
+    lid_pn_map: &HashMap<String, String>,
+    media_spec: Option<&MediaDownloadSpec>,
+    media_path: Option<&String>,
+    media_textures: &mut HashMap<String, Option<egui::TextureHandle>>,
+    media_lru: &mut HashMap<String, u64>,
+    img_inflight: &mut HashSet<(bool, String)>,
+    conv_row_heights: &mut HashMap<u64, f32>,
+) {
+    local_dup.wa_id = Some(wa_id.to_owned());
+    local_dup.status = local_dup.status.advance(DeliveryStatus::Sent);
+    if let Some(list) = buffered_receipts {
+        for (aj, aa, st, ts) in list {
+            apply_receipt_to_message(
+                local_dup,
+                is_group_chat,
+                expected_others,
+                my_digits,
+                aj.as_deref(),
+                aa.as_deref(),
+                lid_pn_map,
+                st,
+                ts,
+            );
+        }
+    }
+    if timestamp_secs > 0 {
+        local_dup.timestamp_secs = timestamp_secs;
+    }
+    backfill_and_invalidate_media(
+        local_dup,
+        media_spec,
+        media_path,
+        media_textures,
+        media_lru,
+        img_inflight,
+        conv_row_heights,
+    );
 }
 
 fn decode_media_image(path: &str) -> Option<egui::ColorImage> {
@@ -11033,6 +12023,189 @@ mod perf_tests {
     }
 
     #[test]
+    fn reorder_favorite_in_accounts_reorders_across_unified_accounts_and_scoped() {
+        let mk_fav_chat = |id: u64, order: i64| Chat {
+            id,
+            wa_jid: Some(format!("9055500002{id}@s.whatsapp.net")),
+            alt_jid: None,
+            name: format!("Fav {id}"),
+            nickname: None,
+            initials: format!("F{id}"),
+            phone: format!("+9055500002{id}"),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: true,
+            favorite_order: order,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: id as u32,
+            last_timestamp_secs: 100 + id as i64,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mk_acc = |id: u64, chats: Vec<Chat>| Account {
+            id,
+            name: format!("Acc {id}"),
+            initials: format!("A{id}"),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: String::new(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats,
+            active_chat_id: None,
+        };
+        let mut accounts = vec![
+            mk_acc(1, vec![mk_fav_chat(10, 1), mk_fav_chat(11, 2)]),
+            mk_acc(2, vec![mk_fav_chat(20, 3)]),
+        ];
+        // Unified reorder: move (2, 20) from index 2 to index 0
+        assert!(reorder_favorite_in_accounts(&mut accounts, 2, 20, 0, None));
+        let mut unified_ordered: Vec<(u64, u64, i64)> = accounts
+            .iter()
+            .flat_map(|a| {
+                a.chats
+                    .iter()
+                    .map(move |c| (a.id, c.id, c.favorite_order))
+            })
+            .collect();
+        unified_ordered.sort_by_key(|x| x.2);
+        assert_eq!(
+            unified_ordered,
+            vec![(2, 20, 1), (1, 10, 2), (1, 11, 3)]
+        );
+        // Scoped reorder on account 1 only: move (1, 11) before (1, 10)
+        assert!(reorder_favorite_in_accounts(&mut accounts, 1, 11, 0, Some(1)));
+        assert_eq!(accounts[0].chats[1].favorite_order, 1);
+        assert_eq!(accounts[0].chats[0].favorite_order, 2);
+        // No-op when targeting same position
+        assert!(!reorder_favorite_in_accounts(&mut accounts, 1, 11, 0, Some(1)));
+    }
+
+    #[test]
+    fn focus_unified_chat_if_needed_switches_from_webapp_or_empty_account_to_active_chat() {
+        let mut c = Chat {
+            id: 501,
+            wa_jid: Some("905550009999@s.whatsapp.net".to_owned()),
+            alt_jid: None,
+            name: "Alice".to_owned(),
+            nickname: None,
+            initials: "AL".to_owned(),
+            phone: "+905550009999".to_owned(),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 1,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 1000,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        c.id = 501;
+
+        let wa = Account {
+            id: 2,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: String::new(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![c],
+            active_chat_id: None,
+        };
+        let teams = Account {
+            id: 3,
+            name: "Teams".to_owned(),
+            initials: "TE".to_owned(),
+            provider: crate::model::AccountProvider::Teams,
+            teams_url: "https://teams.cloud.microsoft/".to_owned(),
+            teams_auto_launch: false,
+            phone: String::new(),
+            color_rgb: [98, 100, 167],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: false,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: Vec::new(),
+            active_chat_id: None,
+        };
+
+        let mut accounts = vec![teams, wa];
+        let mut active_id = 3; // Currently focused on Teams web app
+        let link_statuses = HashMap::new();
+
+        assert!(focus_unified_chat_in_accounts(
+            &mut accounts,
+            &mut active_id,
+            &link_statuses
+        ));
+        assert_eq!(active_id, 2);
+        assert_eq!(accounts[1].active_chat_id, Some(501));
+    }
+
+    #[test]
     fn stealth_presence_settings_deserialize_safely_from_legacy_json() {
         let defaults = AppSettings::default();
         assert!(!defaults.hide_my_online_status);
@@ -11048,5 +12221,298 @@ mod perf_tests {
         .expect("custom stealth presence deserialize");
         assert!(custom.hide_my_online_status);
         assert!(custom.keep_seeing_others_last_seen);
+    }
+
+    fn mk_test_spec(kind: MediaKind) -> MediaDownloadSpec {
+        MediaDownloadSpec {
+            direct_path: "/v/t62.7118-24/test".to_owned(),
+            media_key: vec![1u8; 32],
+            file_sha256: vec![2u8; 32],
+            file_enc_sha256: vec![3u8; 32],
+            file_length: 1024,
+            kind,
+            mimetype: "image/jpeg".to_owned(),
+            filename: None,
+        }
+    }
+
+    #[test]
+    fn auto_download_gate_enforces_connection_kind_cap_dedup_and_cooldown() {
+        let now = Instant::now();
+        let img_spec = mk_test_spec(MediaKind::Image);
+        let stk_spec = mk_test_spec(MediaKind::Sticker);
+        let vid_spec = mk_test_spec(MediaKind::Video);
+        let doc_spec = mk_test_spec(MediaKind::Document);
+
+        let mut inflight = HashSet::new();
+        let mut failed_at = HashMap::new();
+
+        assert!(should_queue_auto_download(
+            true, 1, "WID1", &img_spec, &inflight, &failed_at, now
+        ));
+        assert!(should_queue_auto_download(
+            true, 1, "WID1", &stk_spec, &inflight, &failed_at, now
+        ));
+        assert!(!should_queue_auto_download(
+            false, 1, "WID1", &img_spec, &inflight, &failed_at, now
+        ));
+        assert!(!should_queue_auto_download(
+            true, 1, "", &img_spec, &inflight, &failed_at, now
+        ));
+        assert!(!should_queue_auto_download(
+            true, 1, "WID1", &vid_spec, &inflight, &failed_at, now
+        ));
+        assert!(!should_queue_auto_download(
+            true, 1, "WID1", &doc_spec, &inflight, &failed_at, now
+        ));
+
+        inflight.insert((1, "WID1".to_owned()));
+        assert!(!should_queue_auto_download(
+            true, 1, "WID1", &img_spec, &inflight, &failed_at, now
+        ));
+        for i in 2..=10 {
+            inflight.insert((1, format!("WID{i}")));
+        }
+        assert!(!should_queue_auto_download(
+            true, 1, "WID11", &img_spec, &inflight, &failed_at, now
+        ));
+
+        inflight.clear();
+        failed_at.insert((1, "WID_FAIL".to_owned()), now);
+        assert!(!should_queue_auto_download(
+            true,
+            1,
+            "WID_FAIL",
+            &img_spec,
+            &inflight,
+            &failed_at,
+            now + std::time::Duration::from_secs(10)
+        ));
+        assert!(should_queue_auto_download(
+            true,
+            1,
+            "WID_FAIL",
+            &img_spec,
+            &inflight,
+            &failed_at,
+            now + std::time::Duration::from_secs(16)
+        ));
+    }
+
+    #[test]
+    fn media_backfill_and_outgoing_echo_preserve_media_spec_and_clear_stale_cache() {
+        let missing_path = std::env::temp_dir().join("onyxhub_nonexistent_photo_9991.jpg");
+        let _ = std::fs::remove_file(&missing_path);
+        let recovered_path = std::env::temp_dir().join("onyxhub_recovered_photo_9991.jpg");
+        std::fs::write(&recovered_path, b"stub-jpeg").expect("write temp file");
+        let recovered_str = recovered_path.to_string_lossy().into_owned();
+        let stale_str = missing_path.to_string_lossy().into_owned();
+
+        let mut msg = mk_msg(42, 1_700_000_000);
+        msg.media_path = Some(stale_str.clone());
+        let spec = mk_test_spec(MediaKind::Image);
+
+        let mut media_textures = HashMap::from([(stale_str.clone(), None)]);
+        let mut media_lru = HashMap::from([(stale_str.clone(), 1u64)]);
+        let mut img_inflight = HashSet::from([(false, stale_str.clone())]);
+        let mut conv_row_heights = HashMap::from([(42u64, 96.0_f32)]);
+
+        let changed = backfill_and_invalidate_media(
+            &mut msg,
+            Some(&spec),
+            Some(&recovered_str),
+            &mut media_textures,
+            &mut media_lru,
+            &mut img_inflight,
+            &mut conv_row_heights,
+        );
+        assert!(changed);
+        assert!(msg.media_spec.is_some());
+        assert_eq!(msg.media_path.as_deref(), Some(recovered_str.as_str()));
+        assert!(!media_textures.contains_key(&stale_str));
+        assert!(!media_lru.contains_key(&stale_str));
+        assert!(!img_inflight.contains(&(false, stale_str.clone())));
+        assert!(!conv_row_heights.contains_key(&42));
+
+        // Outgoing echo dedup populates media_spec while keeping valid local photo file
+        let mut local_dup = mk_msg(43, 1_700_000_010);
+        local_dup.outgoing = true;
+        local_dup.media_path = Some(recovered_str.clone());
+        local_dup.media_spec = None;
+        let lid_map = HashMap::new();
+        apply_outgoing_echo_metadata(
+            &mut local_dup,
+            "WA_ECHO_43",
+            1_700_000_012,
+            None,
+            false,
+            None,
+            "905551112233",
+            &lid_map,
+            Some(&spec),
+            Some(&stale_str),
+            &mut media_textures,
+            &mut media_lru,
+            &mut img_inflight,
+            &mut conv_row_heights,
+        );
+        assert_eq!(local_dup.wa_id.as_deref(), Some("WA_ECHO_43"));
+        assert!(local_dup.media_spec.is_some());
+        assert_eq!(
+            local_dup.media_path.as_deref(),
+            Some(recovered_str.as_str())
+        );
+
+        let _ = std::fs::remove_file(&recovered_path);
+    }
+
+    #[test]
+    fn collect_synced_contacts_dedups_lid_pn_excludes_non_dms_and_sorts() {
+        let existing_dm = Chat {
+            id: 77,
+            wa_jid: Some("100000001@lid".to_owned()),
+            alt_jid: Some("905551112233@s.whatsapp.net".to_owned()),
+            name: "+905551112233".to_owned(),
+            nickname: None,
+            initials: "90".to_owned(),
+            phone: "+905551112233".to_owned(),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived: false,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: 0,
+            typing_text: None,
+            avatar_seed: 1,
+            last_timestamp_secs: 100,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let mut group_chat = existing_dm.clone();
+        group_chat.id = 88;
+        group_chat.wa_jid = Some("120363000000111@g.us".to_owned());
+        group_chat.alt_jid = None;
+        group_chat.is_group = true;
+        group_chat.name = "Team Group".to_owned();
+
+        let acc = Account {
+            id: 1,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: "+905550000000".to_owned(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::from([
+                ("905551112233@s.whatsapp.net".to_owned(), "Zeynep Kaya".to_owned()),
+                ("100000001@lid".to_owned(), "+905551112233".to_owned()),
+                ("905559998877@s.whatsapp.net".to_owned(), "Ahmet Yilmaz".to_owned()),
+                ("120363000000111@g.us".to_owned(), "Group Ignored".to_owned()),
+                ("12345@newsletter".to_owned(), "Newsletter Ignored".to_owned()),
+                ("status@broadcast".to_owned(), "Status Ignored".to_owned()),
+            ]),
+            lid_pn_map: HashMap::from([(
+                "100000001@lid".to_owned(),
+                "905551112233@s.whatsapp.net".to_owned(),
+            )]),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![existing_dm, group_chat],
+            active_chat_id: Some(77),
+        };
+
+        let contacts = collect_synced_contacts(&acc);
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].name, "Ahmet Yilmaz");
+        assert_eq!(contacts[0].jid, "905559998877@s.whatsapp.net");
+        assert_eq!(contacts[0].existing_chat_id, None);
+
+        assert_eq!(contacts[1].name, "Zeynep Kaya");
+        assert_eq!(contacts[1].jid, "905551112233@s.whatsapp.net");
+        assert_eq!(contacts[1].existing_chat_id, Some(77));
+
+        let hits = search_synced_contacts(&[acc], Some(1), "ahmet", &HashSet::new(), 12);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Ahmet Yilmaz");
+    }
+
+    #[test]
+    fn history_fetch_outcomes_continue_on_new_messages_and_exhaust_on_empty_page() {
+        let mut meta: HashMap<(u64, String), HistoryFetchState> = HashMap::new();
+        let jid = "905551112233@s.whatsapp.net".to_owned();
+        meta.insert(
+            (1, jid.clone()),
+            HistoryFetchState {
+                inflight_since: Some(Instant::now()),
+                last_attempt_at: Some(Instant::now()),
+                prev_msg_count: 80,
+                auto_continue: true,
+                exhausted: false,
+                pages_loaded: 0,
+            },
+        );
+
+        let cont = resolve_history_fetch_outcomes(
+            &mut meta,
+            1,
+            vec![(jid.clone(), None, Some(jid.clone()), 42, 100)],
+        );
+        assert_eq!(cont, vec![(1, 42)]);
+        let st = meta.get(&(1, jid.clone())).expect("state exists");
+        assert!(st.inflight_since.is_none());
+        assert!(st.last_attempt_at.is_none());
+        assert!(!st.exhausted);
+        assert_eq!(st.pages_loaded, 1);
+
+        // Next fetch returns 0 new messages -> marks exhausted and stops auto_continue
+        meta.get_mut(&(1, jid.clone())).unwrap().inflight_since = Some(Instant::now());
+        let cont2 = resolve_history_fetch_outcomes(
+            &mut meta,
+            1,
+            vec![(jid.clone(), None, Some(jid.clone()), 42, 0)],
+        );
+        assert!(cont2.is_empty());
+        let st2 = meta.get(&(1, jid)).expect("state exists");
+        assert!(st2.exhausted);
+        assert!(!st2.auto_continue);
+    }
+
+    #[test]
+    fn history_fetch_cooldown_blocks_non_force_retry_while_allowing_force() {
+        let now = Instant::now();
+        let failed = HistoryFetchState {
+            inflight_since: None,
+            last_attempt_at: Some(now),
+            prev_msg_count: 10,
+            auto_continue: false,
+            exhausted: false,
+            pages_loaded: 0,
+        };
+        assert!(!can_start_history_fetch(&failed, false, now + Duration::from_secs(5)));
+        assert!(can_start_history_fetch(&failed, true, now + Duration::from_secs(5)));
+        assert!(can_start_history_fetch(&failed, false, now + Duration::from_secs(21)));
     }
 }

@@ -99,6 +99,7 @@ impl eframe::App for ObsidianApp {
         // Keep polling gently ONLY when background tasks need wakeups; avoid hammering GPU when idle
         if self.screenshot_path.is_none() {
             if self.has_pending_image_decodes()
+                || !self.media_auto_inflight.is_empty()
                 || self.file_picker_rx.is_some()
                 || self.backup_restore_rx.is_some()
                 || self.wallpaper_picker_rx.is_some()
