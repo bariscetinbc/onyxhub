@@ -240,7 +240,7 @@ pub struct AppSettings {
     pub double_click_to_reply: bool,
     #[serde(default)]
     pub reduce_motion: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub unified_chat: bool,
     #[serde(default)]
     pub run_in_background: bool,
@@ -337,7 +337,7 @@ impl Default for AppSettings {
             recent_emojis: Vec::new(),
             double_click_to_reply: true,
             reduce_motion: false,
-            unified_chat: false,
+            unified_chat: true,
             run_in_background: false,
             bg_permission_dismissed: false,
             battery_opt_banner_dismissed: false,

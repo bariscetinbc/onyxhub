@@ -6837,6 +6837,40 @@ impl ObsidianApp {
         self.dirty = true;
     }
 
+    /// Activates the all-in-one Unified Inbox and focuses an active WhatsApp conversation
+    /// when the currently selected profile is a web app or has no active chats.
+    pub fn open_unified_inbox(&mut self) {
+        self.set_unified_chat(true);
+        self.view = MainView::Chats;
+        self.settings.show_chat_sidebar = true;
+        let active_needs_wa_focus = self
+            .accounts
+            .iter()
+            .find(|a| a.id == self.active_account_id)
+            .is_none_or(|a| {
+                !a.enabled
+                    || a.provider.is_web_app()
+                    || a.chats.iter().all(|c| c.archived)
+                    || matches!(self.link_status(a.id), LiveLinkStatus::LoggedOut)
+            });
+        if active_needs_wa_focus {
+            if let Some((target_acc_id, top_chat_id)) =
+                pick_unified_focus_account(&self.accounts, &self.link_statuses)
+            {
+                self.active_account_id = target_acc_id;
+                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == target_acc_id) {
+                    let valid_active = acc
+                        .active_chat_id
+                        .is_some_and(|cid| acc.chats.iter().any(|c| c.id == cid && !c.archived));
+                    if !valid_active {
+                        acc.active_chat_id = top_chat_id;
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Opens or creates a pinned Saved Messages (Note to Self) conversation on WhatsApp.
     pub fn open_or_create_saved_messages(&mut self) {
         let target_acc_id = self
@@ -9497,6 +9531,36 @@ fn refresh_group_message_senders(acc: &mut Account) {
     }
 }
 
+pub(crate) fn pick_unified_focus_account(
+    accounts: &[Account],
+    link_statuses: &HashMap<u64, LiveLinkStatus>,
+) -> Option<(u64, Option<u64>)> {
+    accounts
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && !a.provider.is_web_app()
+                && !matches!(link_statuses.get(&a.id), Some(LiveLinkStatus::LoggedOut))
+        })
+        .filter_map(|a| {
+            let mut active_chats: Vec<&Chat> = a.chats.iter().filter(|c| !c.archived).collect();
+            if active_chats.is_empty() {
+                return None;
+            }
+            active_chats.sort_by_key(|c| (std::cmp::Reverse(c.pinned), std::cmp::Reverse(c.last_timestamp_secs)));
+            let top_chat = active_chats.first().map(|c| c.id);
+            let max_ts = active_chats
+                .iter()
+                .map(|c| c.last_timestamp_secs)
+                .max()
+                .unwrap_or(0);
+            let has_unread = active_chats.iter().any(|c| c.unread_count > 0);
+            Some(((has_unread, max_ts), a.id, top_chat))
+        })
+        .max_by_key(|item| item.0)
+        .map(|(_, acc_id, chat_id)| (acc_id, chat_id))
+}
+
 pub(crate) fn favorite_sort_key(chat: &Chat) -> (bool, i64, std::cmp::Reverse<i64>) {
     (
         chat.favorite_order <= 0,
@@ -10787,5 +10851,115 @@ mod perf_tests {
         assert!(toggle_favorite_in_accounts(&mut accounts, 1, 3));
         assert!(!accounts[0].chats[2].favorite);
         assert_eq!(accounts[0].chats[2].favorite_order, 0);
+    }
+
+    #[test]
+    fn open_unified_inbox_unifies_accounts_and_focuses_active_wa_chat() {
+        let mk_chat = |id: u64, ts: i64, unread: usize, archived: bool| Chat {
+            id,
+            wa_jid: Some(format!("9055500001{id}@s.whatsapp.net")),
+            alt_jid: None,
+            name: format!("Contact {id}"),
+            nickname: None,
+            initials: format!("C{id}"),
+            phone: format!("+9055500001{id}"),
+            subtitle: "WhatsApp".to_owned(),
+            about: None,
+            presence_text: None,
+            participant_count: None,
+            participants: Vec::new(),
+            participant_entries: Vec::new(),
+            avatar_path: None,
+            is_business: false,
+            is_group: false,
+            pinned: false,
+            muted: false,
+            muted_until_secs: None,
+            archived,
+            favorite: false,
+            favorite_order: 0,
+            notes: String::new(),
+            folders: Vec::new(),
+            pinned_message_id: None,
+            custom_wallpaper_path: None,
+            disappearing_secs: 0,
+            notify_sound: None,
+            read_receipt_mode: crate::model::ReadReceiptMode::Default,
+            unread_count: unread,
+            typing_text: None,
+            avatar_seed: id as u32,
+            last_timestamp_secs: ts,
+            last_time: String::new(),
+            messages: Vec::new(),
+            draft: String::new(),
+        };
+        let teams = Account {
+            id: 3,
+            name: "Teams".to_owned(),
+            initials: "TE".to_owned(),
+            provider: crate::model::AccountProvider::Teams,
+            teams_url: "https://teams.cloud.microsoft/".to_owned(),
+            teams_auto_launch: false,
+            phone: String::new(),
+            color_rgb: [98, 100, 167],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: false,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: Vec::new(),
+            active_chat_id: None,
+        };
+        let wa1 = Account {
+            id: 1,
+            name: "Personal".to_owned(),
+            initials: "PE".to_owned(),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: "+905551110001".to_owned(),
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![mk_chat(10, 100, 0, true), mk_chat(11, 200, 0, false)],
+            active_chat_id: None,
+        };
+        let wa2 = Account {
+            id: 2,
+            name: "Work".to_owned(),
+            initials: "WO".to_owned(),
+            provider: crate::model::AccountProvider::WhatsApp,
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            phone: "+905551110002".to_owned(),
+            color_rgb: [88, 69, 216],
+            enabled: true,
+            muted: false,
+            notify_sound: crate::model::NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats: vec![mk_chat(20, 150, 2, false)],
+            active_chat_id: None,
+        };
+        let mut statuses = HashMap::new();
+        statuses.insert(2, LiveLinkStatus::LoggedOut);
+
+        // Logged-out account 2 is skipped; account 1's active (non-archived) chat 11 is focused.
+        assert_eq!(
+            pick_unified_focus_account(&[teams, wa1, wa2], &statuses),
+            Some((1, Some(11)))
+        );
     }
 }

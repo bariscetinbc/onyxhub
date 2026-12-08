@@ -1017,17 +1017,17 @@ mod tests {
     }
 
     #[test]
-    fn unified_chat_setting_defaults_false_and_deserializes_legacy() {
-        assert!(!crate::model::AppSettings::default().unified_chat);
+    fn unified_chat_setting_defaults_true_and_deserializes_legacy() {
+        assert!(crate::model::AppSettings::default().unified_chat);
         let parsed: crate::model::AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!parsed.unified_chat);
+        assert!(parsed.unified_chat);
         assert!(!parsed.biometric_unlock_enabled);
         assert!(!parsed.away_reply_enabled);
         assert!(parsed.away_reply_only_quiet_hours);
         assert!(parsed.merge_unified_contacts);
-        let enabled: crate::model::AppSettings =
-            serde_json::from_str(r#"{"unified_chat": true}"#).unwrap();
-        assert!(enabled.unified_chat);
+        let disabled: crate::model::AppSettings =
+            serde_json::from_str(r#"{"unified_chat": false}"#).unwrap();
+        assert!(!disabled.unified_chat);
     }
 
     #[test]

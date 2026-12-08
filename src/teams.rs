@@ -65,7 +65,12 @@ pub fn normalize_teams_url(raw: &str) -> String {
             | "https://teams.microsoft.com/"
             | "https://teams.microsoft.com/v2"
             | "https://teams.microsoft.com/v2/"
-    ) {
+    ) || lower.starts_with("https://teams.microsoft.com/dl/launcher/")
+        || lower.starts_with("http://teams.microsoft.com/dl/launcher/")
+        || lower.starts_with("https://teams.microsoft.com/downloads")
+        || lower.starts_with("https://teams.microsoft.com/_")
+        || lower.starts_with("https://teams.cloud.microsoft/dl/launcher/")
+    {
         return default_teams_url();
     }
     normalized
@@ -1211,6 +1216,14 @@ mod tests {
         );
         assert_eq!(
             normalize_teams_url("https://teams.microsoft.com/v2/"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.microsoft.com/dl/launcher/launcher.html?url=test"),
+            "https://teams.cloud.microsoft/"
+        );
+        assert_eq!(
+            normalize_teams_url("https://teams.microsoft.com/_#/conversations/123"),
             "https://teams.cloud.microsoft/"
         );
         assert_eq!(

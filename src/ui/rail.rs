@@ -79,6 +79,94 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .collect();
 
                 let total_accounts = accounts_snapshot.len();
+                let show_unified_btn = app.settings.unified_chat
+                    || accounts_snapshot.iter().filter(|a| a.enabled).count() > 1;
+                if show_unified_btn {
+                    let active_is_webapp = app
+                        .active_account()
+                        .is_some_and(|a| a.provider.is_web_app());
+                    let unified_sel = app.settings.unified_chat
+                        && matches!(app.view, MainView::Chats | MainView::Calls)
+                        && !active_is_webapp;
+                    let total_wa_unread: usize = accounts_snapshot
+                        .iter()
+                        .filter(|a| a.enabled && !a.provider.is_web_app() && !a.muted)
+                        .map(|a| a.unread)
+                        .sum();
+                    let (u_rect, u_resp) =
+                        ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                    let ctx = ui.ctx();
+                    let u_hover =
+                        ctx.animate_bool_with_time(u_resp.id.with("uhov"), u_resp.hovered(), 0.13);
+                    let u_sel =
+                        ctx.animate_bool_with_time(u_resp.id.with("usel"), unified_sel, 0.18);
+                    let u_bg = lerp_color(
+                        lerp_color(palette.surface, palette.surface_hover, u_hover),
+                        palette.accent_dim,
+                        u_sel,
+                    );
+                    ui.painter()
+                        .rect_filled(u_rect, CornerRadius::same(11), u_bg);
+                    ui.painter().rect_stroke(
+                        u_rect,
+                        CornerRadius::same(11),
+                        Stroke::new(
+                            if unified_sel { 1.4 } else { 1.0 },
+                            if unified_sel {
+                                palette.accent
+                            } else {
+                                palette.outline_strong
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            pos2(u_rect.center().x, u_rect.top() + 16.0),
+                            vec2(16.0, 16.0),
+                        ),
+                        Icon::Chats,
+                        if unified_sel {
+                            palette.accent
+                        } else {
+                            palette.text
+                        },
+                    );
+                    ui.painter().text(
+                        pos2(u_rect.center().x, u_rect.top() + 33.0),
+                        egui::Align2::CENTER_CENTER,
+                        "ALL",
+                        FontId::proportional(9.0),
+                        if unified_sel {
+                            palette.accent
+                        } else {
+                            palette.secondary
+                        },
+                    );
+                    if total_wa_unread > 0 {
+                        let dot_c = pos2(u_rect.right() - 7.0, u_rect.top() + 7.0);
+                        ui.painter().circle_filled(dot_c, 3.4, palette.accent);
+                    }
+                    if unified_sel {
+                        let pill = egui::Rect::from_center_size(
+                            pos2(u_rect.left() - 3.5, u_rect.center().y),
+                            vec2(3.5, 22.0),
+                        );
+                        ui.painter()
+                            .rect_filled(pill, CornerRadius::same(2), palette.accent);
+                    }
+                    let tip = if total_wa_unread > 0 {
+                        format!("Unified Inbox (All active chats · {total_wa_unread} unread)")
+                    } else {
+                        "Unified Inbox (All active chats in one list)".to_owned()
+                    };
+                    if u_resp.on_hover_text(tip).clicked() {
+                        app.open_unified_inbox();
+                    }
+                    ui.add_space(5.0);
+                }
+
                 let mut selected_center_y: Option<f32> = None;
                 let mut slot_rects: Vec<egui::Rect> = Vec::with_capacity(total_accounts);
                 let mut drag_visual: Option<(usize, AccountProvider, Color32, bool)> = None;
@@ -95,7 +183,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         logged_in,
                     } = acc_snap;
                     let webapp_running = provider.is_web_app() && app.teams_status(id).is_running();
-                    let selected = app.active_account_id == id
+                    let selected = (provider.is_web_app() || !app.settings.unified_chat)
+                        && app.active_account_id == id
                         && matches!(app.view, MainView::Chats | MainView::Calls);
                     let (btn_rect, resp) =
                         ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click_and_drag());
@@ -335,6 +424,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     });
 
                     if app.dragging_account_id.is_none() && resp.on_hover_text(tip).clicked() {
+                        if !provider.is_web_app() {
+                            app.set_unified_chat(false);
+                        }
                         app.select_account(id);
                     }
                     ui.add_space(5.0);

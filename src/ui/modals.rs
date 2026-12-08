@@ -8,7 +8,7 @@ use crate::app::{ACCOUNT_SWATCHES, ObsidianApp, swatch_index_for_provider};
 use crate::model::{AccountProvider, MainView};
 use crate::theme::{
     Icon, Palette, click_ripple, icon_button, lerp_color, paint_icon, paint_provider_badge,
-    toggle_switch,
+    pill_chip, toggle_switch,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -1429,7 +1429,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
                             "Global Quick Switcher (Chats, Messages & Commands)",
                             "Ctrl + K",
                         ),
-                        ("Unified Unread Inbox", "Ctrl + I"),
+                        ("Unified Inbox (All Active & Unread)", "Ctrl + I"),
                         ("Privacy Blur Mode (Screen Share)", "Ctrl + B"),
                         ("Lock Application Immediately", "Ctrl + L"),
                         ("Paste Image / Drop File to Attach", "Ctrl + V / Drop"),
@@ -2284,8 +2284,8 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 SwitcherAction::OpenStarred,
             ),
             (
-                "Unified Unread Inbox",
-                "View unread chats from all WhatsApp accounts in one list",
+                "Unified Inbox",
+                "View all active or unread chats across every account in one list",
                 "Ctrl+I",
                 SwitcherAction::OpenUnifiedInbox,
             ),
@@ -4560,35 +4560,65 @@ struct UnifiedInboxRow {
     preview: String,
     last_time: String,
     unread_count: usize,
+    pinned: bool,
     last_ts: i64,
 }
 
-/// Unified Unread Inbox showing all unread conversations across every WhatsApp account in one list.
+/// Unified Inbox showing all active (or filtered unread) conversations across every enabled account.
 fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.unified_inbox_open {
         return;
     }
 
+    let unread_only_id = egui::Id::unique("unified-modal-unread-only");
+    let query_id = egui::Id::unique("unified-modal-query");
+    let mut unread_only: bool = ctx.data(|d| d.get_temp(unread_only_id)).unwrap_or(false);
+    let mut query: String = ctx.data(|d| d.get_temp(query_id)).unwrap_or_default();
+    let trimmed_q = query.trim().to_lowercase();
+
+    let mut total_active = 0usize;
+    let mut total_unread = 0usize;
     let mut rows: Vec<UnifiedInboxRow> = Vec::new();
     for acc in &app.accounts {
+        if !acc.enabled
+            || acc.provider.is_web_app()
+            || matches!(
+                app.link_status(acc.id),
+                crate::live::LiveLinkStatus::LoggedOut
+            )
+        {
+            continue;
+        }
         let col = acc.color();
         for chat in &acc.chats {
-            if chat.unread_count > 0 && !chat.archived {
-                rows.push(UnifiedInboxRow {
-                    acc_id: acc.id,
-                    chat_id: chat.id,
-                    acc_name: acc.name.clone(),
-                    acc_col: col,
-                    chat_name: chat.name.clone(),
-                    preview: chat.last_preview(),
-                    last_time: chat.last_time.clone(),
-                    unread_count: chat.unread_count,
-                    last_ts: chat.last_timestamp_secs,
-                });
+            if chat.archived {
+                continue;
             }
+            total_active += 1;
+            if chat.unread_count > 0 {
+                total_unread += 1;
+            }
+            if unread_only && chat.unread_count == 0 {
+                continue;
+            }
+            if !trimmed_q.is_empty() && !crate::search::chat_matches_query(chat, &trimmed_q) {
+                continue;
+            }
+            rows.push(UnifiedInboxRow {
+                acc_id: acc.id,
+                chat_id: chat.id,
+                acc_name: acc.name.clone(),
+                acc_col: col,
+                chat_name: chat.display_name().to_owned(),
+                preview: chat.last_preview(),
+                last_time: chat.last_time.clone(),
+                unread_count: chat.unread_count,
+                pinned: chat.pinned,
+                last_ts: chat.last_timestamp_secs,
+            });
         }
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.last_ts));
+    rows.sort_by_key(|r| (std::cmp::Reverse(r.pinned), std::cmp::Reverse(r.last_ts)));
 
     let mut open = true;
     let mut jump_target: Option<(u64, u64)> = None;
@@ -4596,9 +4626,9 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
 
     show_sheet_or_window(
         ctx,
-        "Unified Unread Inbox",
-        500.0,
-        460.0,
+        "Unified Inbox",
+        520.0,
+        490.0,
         14,
         16,
         palette.overlay,
@@ -4614,14 +4644,17 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                         ui.set_max_width(summary_w);
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         ui.label(
-                            RichText::new(format!("{} unread conversation(s) across all accounts", rows.len()))
-                                .size(12.2)
-                                .color(palette.secondary),
+                            RichText::new(format!(
+                                "{} active · {} unread across all accounts",
+                                total_active, total_unread
+                            ))
+                            .size(12.2)
+                            .color(palette.secondary),
                         );
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !rows.is_empty()
+                    if total_unread > 0
                         && ui
                             .add(
                                 egui::Button::new(
@@ -4639,6 +4672,22 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                     }
                 });
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if pill_chip(ui, palette, "All Active", Some(total_active), !unread_only).clicked() {
+                    unread_only = false;
+                }
+                if pill_chip(ui, palette, "Unread", Some(total_unread), unread_only).clicked() {
+                    unread_only = true;
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    TextEdit::singleline(&mut query)
+                        .hint_text("Filter chats…")
+                        .desired_width((ui.available_width() - 6.0).max(90.0)),
+                );
+            });
             ui.add_space(10.0);
 
             ScrollArea::vertical()
@@ -4649,16 +4698,22 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("You're all caught up!")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(palette.text),
+                                RichText::new(if unread_only {
+                                    "You're all caught up!"
+                                } else {
+                                    "No active conversations yet"
+                                })
+                                .size(14.5)
+                                .strong()
+                                .color(palette.text),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Unread messages from all your WhatsApp accounts will appear here.")
-                                    .size(12.0)
-                                    .color(palette.secondary),
+                                RichText::new(
+                                    "Active chats from all your connected WhatsApp accounts will appear here.",
+                                )
+                                .size(12.0)
+                                .color(palette.secondary),
                             );
                         });
                     } else {
@@ -4702,18 +4757,22 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                Frame::new()
-                                                    .fill(palette.accent)
-                                                    .corner_radius(CornerRadius::same(9))
-                                                    .inner_margin(Margin::symmetric(6, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(entry.unread_count.to_string())
+                                                if entry.unread_count > 0 {
+                                                    Frame::new()
+                                                        .fill(palette.accent)
+                                                        .corner_radius(CornerRadius::same(9))
+                                                        .inner_margin(Margin::symmetric(6, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    entry.unread_count.to_string(),
+                                                                )
                                                                 .size(10.5)
                                                                 .strong()
                                                                 .color(palette.on_accent),
-                                                        );
-                                                    });
+                                                            );
+                                                        });
+                                                }
                                                 ui.label(
                                                     RichText::new(&entry.last_time)
                                                         .size(10.5)
@@ -4749,6 +4808,11 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                 });
         },
     );
+
+    ctx.data_mut(|d| {
+        d.insert_temp(unread_only_id, unread_only);
+        d.insert_temp(query_id, query);
+    });
 
     if !open {
         app.unified_inbox_open = false;

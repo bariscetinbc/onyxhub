@@ -199,6 +199,11 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             });
 
             // Optional Integrated Account Selector pills (ZapZap setting)
+            let wa_enabled_cnt = app
+                .accounts
+                .iter()
+                .filter(|a| a.enabled && !a.provider.is_web_app())
+                .count();
             if app.settings.integrated_account_selector {
                 ui.add_space(6.0);
                 ScrollArea::horizontal()
@@ -207,20 +212,63 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+                            let all_unread: usize = app
+                                .accounts
+                                .iter()
+                                .filter(|a| a.enabled && !a.provider.is_web_app())
+                                .map(|a| a.unread_total())
+                                .sum();
+                            if pill_chip(ui, palette, "All", Some(all_unread), unified).clicked() {
+                                app.open_unified_inbox();
+                            }
                             let list: Vec<(u64, String, usize)> = app
                                 .accounts
                                 .iter()
                                 .filter(|a| a.enabled)
                                 .map(|a| (a.id, a.name.clone(), a.unread_total()))
                                 .collect();
+                            let mut switch_to_acc: Option<u64> = None;
                             for (id, name, unread) in list {
-                                let active = app.active_account_id == id;
+                                let active = !unified && app.active_account_id == id;
                                 if pill_chip(ui, palette, &name, Some(unread), active).clicked() {
-                                    app.select_account(id);
+                                    switch_to_acc = Some(id);
                                 }
+                            }
+                            if let Some(id) = switch_to_acc {
+                                app.set_unified_chat(false);
+                                app.select_account(id);
                             }
                         });
                     });
+            } else if !unified && wa_enabled_cnt > 1 {
+                ui.add_space(4.0);
+                let acc_label = app
+                    .active_account()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "Account".to_owned());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Filtered: {acc_label}"))
+                            .size(10.5)
+                            .color(palette.dim),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Show all chats")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.accent_dim)
+                            .stroke(Stroke::new(1.0, palette.accent))
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        app.open_unified_inbox();
+                    }
+                });
             }
 
             ui.add_space(8.0);
@@ -1029,6 +1077,12 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let active_account_id = app.active_account_id;
             let accounts = &app.accounts;
             let avatar_textures = &app.avatar_textures;
+            let multi_wa = app
+                .accounts
+                .iter()
+                .filter(|a| a.enabled && !a.provider.is_web_app())
+                .count()
+                > 1;
             let row_h = if compact { 44.0 } else { 56.0 };
             let base_av_r = if compact { 15.5 } else { 19.0 };
             ScrollArea::vertical()
@@ -1312,6 +1366,45 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             palette.secondary,
                                         );
                                         badge_right -= mw + 5.0;
+                                    }
+
+                                    if unified && multi_wa {
+                                        let acc_tag: String = if acc.name.chars().count() > 9 {
+                                            let mut s: String = acc.name.chars().take(8).collect();
+                                            s.push('…');
+                                            s
+                                        } else {
+                                            acc.name.clone()
+                                        };
+                                        let ag = ui.painter().layout_no_wrap(
+                                            acc_tag,
+                                            FontId::proportional(9.2),
+                                            row_account_color,
+                                        );
+                                        let aw = (ag.size().x + 8.0).clamp(22.0, 68.0);
+                                        let ar = egui::Rect::from_min_size(
+                                            pos2(badge_right - aw, rect.bottom() - 22.0),
+                                            vec2(aw, 15.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            ar,
+                                            CornerRadius::same(7),
+                                            Color32::from_rgba_unmultiplied(
+                                                row_account_color.r(),
+                                                row_account_color.g(),
+                                                row_account_color.b(),
+                                                34,
+                                            ),
+                                        );
+                                        ui.painter().galley(
+                                            pos2(
+                                                ar.center().x - ag.size().x * 0.5,
+                                                ar.center().y - ag.size().y * 0.5,
+                                            ),
+                                            ag,
+                                            row_account_color,
+                                        );
+                                        badge_right -= aw + 5.0;
                                     }
 
                                     let mut preview_x = text_left;

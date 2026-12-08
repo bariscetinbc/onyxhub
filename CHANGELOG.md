@@ -2,6 +2,14 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.1.1
+
+### Android Microsoft Teams Post-Login Fix & Unified Inbox Improvements
+- **Android Teams Post-Login Recovery**: Fixed the infinite retry loop that could leave Chromium's `"Webpage not available"` screen visible after signing into Teams, automatically recovered post-login OAuth, launcher, and custom-scheme redirects back to `https://teams.cloud.microsoft/`, enabled cleartext SSO redirect hops, normalized legacy Teams launcher URLs, and added an error recovery card with **Open Home**, **Reload**, and **Clear Cache & Retry** actions.
+- **Unified Inbox (All Active Chats)**: Enabled the all-in-one Unified Inbox by default across desktop and mobile, added a dedicated **ALL** Unified Inbox button at the top of the left rail and an always-visible **All** pill on mobile, added colored account badges on unified chat rows, and upgraded the `Ctrl+I` Unified Inbox modal to display all active conversations with **All Active / Unread** filtering and search.
+
+---
+
 ## v3.1.0
 
 ### Beeper-Style Favorites Bar, Routing Fix & Mobile Bubble Layout Fix

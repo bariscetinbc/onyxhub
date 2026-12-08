@@ -114,6 +114,12 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                     if resp.clicked() {
                         if tab == MobileTab::Inbox {
+                            if app.mobile_tab == MobileTab::Inbox
+                                && !app.mobile_show_conversation
+                                && app.settings.unified_chat
+                            {
+                                app.mobile_inbox_account = None;
+                            }
                             app.mobile_show_conversation = false;
                             app.contact_info_open = false;
                         } else if tab == MobileTab::Settings {
@@ -394,7 +400,12 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         }
                                     })
                                     .unwrap_or_else(|| prov.default_url().to_owned());
-                                app.teams.navigate(aid, &home_url);
+                                let target_url = if prov == AccountProvider::Teams {
+                                    crate::teams::normalize_teams_url(&home_url)
+                                } else {
+                                    home_url
+                                };
+                                app.teams.navigate(aid, &target_url);
                             }
                             if icon_button(ui, palette, Icon::Refresh, 40.0, false, "Reload page")
                                 .clicked()
@@ -550,12 +561,13 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if unified {
+                        let show_all_pill = unified || acc_pills.len() > 1;
+                        if show_all_pill {
                             let all_selected = app.mobile_inbox_account.is_none();
                             if pill_chip(ui, palette, "All", Some(combined_wa_unread), all_selected)
                                 .clicked()
                             {
-                                app.mobile_inbox_account = None;
+                                app.set_unified_chat(true);
                             }
                         }
                         for p in acc_pills {
@@ -985,7 +997,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             let mut jump_mobile_msg: Option<(u64, u64, u64)> = None;
 
-            if unified && app.mobile_inbox_account.is_none() && query.is_empty() {
+            if app.mobile_inbox_account.is_none() && query.is_empty() {
                 let mob_webapps: Vec<(u64, String, Color32, usize)> = app
                     .accounts
                     .iter()
@@ -1622,6 +1634,44 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
                                     badge_left = mr.left() - 6.0;
                                 }
+                                if multi_wa && mobile_inbox_account.is_none() {
+                                    let acc_tag: String = if acc.name.chars().count() > 10 {
+                                        let mut s: String = acc.name.chars().take(9).collect();
+                                        s.push('…');
+                                        s
+                                    } else {
+                                        acc.name.clone()
+                                    };
+                                    let tag_g = ui.painter().layout_no_wrap(
+                                        acc_tag,
+                                        FontId::proportional(10.0),
+                                        acc_color,
+                                    );
+                                    let tw = (tag_g.size().x + 10.0).clamp(24.0, 82.0);
+                                    let tr = egui::Rect::from_min_size(
+                                        pos2(badge_left - tw, rect.top() + 40.0),
+                                        vec2(tw, 19.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        tr,
+                                        CornerRadius::same(9),
+                                        Color32::from_rgba_unmultiplied(
+                                            acc_color.r(),
+                                            acc_color.g(),
+                                            acc_color.b(),
+                                            34,
+                                        ),
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            tr.center().x - tag_g.size().x * 0.5,
+                                            tr.center().y - tag_g.size().y * 0.5,
+                                        ),
+                                        tag_g,
+                                        acc_color,
+                                    );
+                                    badge_left = tr.left() - 6.0;
+                                }
                                 if merged_count > 1 {
                                     let m_txt = format!("+{}", merged_count - 1);
                                     let bw = (m_txt.len() as f32 * 6.8 + 10.0).max(22.0);
@@ -1642,6 +1692,44 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         palette.secondary,
                                     );
                                     badge_left = mr.left() - 6.0;
+                                }
+                                if multi_wa && mobile_inbox_account.is_none() {
+                                    let acc_tag: String = if acc.name.chars().count() > 10 {
+                                        let mut s: String = acc.name.chars().take(9).collect();
+                                        s.push('…');
+                                        s
+                                    } else {
+                                        acc.name.clone()
+                                    };
+                                    let tag_g = ui.painter().layout_no_wrap(
+                                        acc_tag,
+                                        FontId::proportional(10.0),
+                                        acc_color,
+                                    );
+                                    let tw = (tag_g.size().x + 10.0).clamp(24.0, 82.0);
+                                    let tr = egui::Rect::from_min_size(
+                                        pos2(badge_left - tw, rect.top() + 40.0),
+                                        vec2(tw, 19.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        tr,
+                                        CornerRadius::same(9),
+                                        Color32::from_rgba_unmultiplied(
+                                            acc_color.r(),
+                                            acc_color.g(),
+                                            acc_color.b(),
+                                            34,
+                                        ),
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            tr.center().x - tag_g.size().x * 0.5,
+                                            tr.center().y - tag_g.size().y * 0.5,
+                                        ),
+                                        tag_g,
+                                        acc_color,
+                                    );
+                                    badge_left = tr.left() - 6.0;
                                 }
 
                                 let has_draft = !c.draft.trim().is_empty();

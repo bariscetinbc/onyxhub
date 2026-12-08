@@ -38,6 +38,7 @@
         android:hasCode="true"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="false"
+        android:usesCleartextTraffic="true"
         android:debuggable="false">
 
         <meta-data

@@ -27,6 +27,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -37,12 +38,16 @@ public final class OnyxWebViewHost {
     private static final int NAV_LOAD_URL = 3;
     private static final int NAV_CLOSE = 4;
 
-    private static final String DEFAULT_CHROME_VER = "Chrome/133.0.6943.137";
+    private static final String DEFAULT_CHROME_VER = "Chrome/136.0.0.0";
+    private static final String LOCAL_RECOVERY_BASE_URL = "https://onyxhub.local/recovery";
+    private static final String LOCAL_RESET_CACHE_URL = "https://onyxhub.local/reset-cache";
     private static final Pattern CHROME_VER_RE = Pattern.compile("Chrome/[\\d.]+");
 
     private static final HashMap<Long, WebView> WEB_VIEWS = new HashMap<Long, WebView>();
     private static final HashMap<Long, String> INITIAL_URLS = new HashMap<Long, String>();
     private static final HashMap<Long, Integer> ERROR_RETRIES = new HashMap<Long, Integer>();
+    private static final IdentityHashMap<WebView, Boolean> PAGE_HAD_ERROR =
+        new IdentityHashMap<WebView, Boolean>();
     private static final ArrayList<WebView> POPUPS = new ArrayList<WebView>();
     private static OnyxWebContainer container;
     private static boolean containerAttached = false;
@@ -118,13 +123,125 @@ public final class OnyxWebViewHost {
         return lowerUrl.startsWith("market://")
             || lowerUrl.startsWith("msteams://")
             || lowerUrl.startsWith("ms-teams://")
+            || lowerUrl.startsWith("msteams-app://")
+            || lowerUrl.startsWith("teams://")
             || lowerUrl.startsWith("ms-appx-web://")
+            || lowerUrl.startsWith("microsoft-edge://")
+            || lowerUrl.startsWith("edge://")
+            || lowerUrl.startsWith("ms-officeapp://")
+            || lowerUrl.startsWith("ms-word://")
+            || lowerUrl.startsWith("ms-excel://")
+            || lowerUrl.startsWith("ms-powerpoint://")
             || lowerUrl.startsWith("fb-messenger://")
             || lowerUrl.startsWith("fb://")
             || lowerUrl.startsWith("discord://")
             || lowerUrl.startsWith("slack://")
             || lowerUrl.startsWith("tg://")
             || lowerUrl.startsWith("instagram://");
+    }
+
+    private static boolean isTeamsScheme(String lowerUrl) {
+        if (lowerUrl == null) {
+            return false;
+        }
+        return lowerUrl.startsWith("msteams://")
+            || lowerUrl.startsWith("ms-teams://")
+            || lowerUrl.startsWith("msteams-app://")
+            || lowerUrl.startsWith("teams://")
+            || lowerUrl.startsWith("ms-appx-web://");
+    }
+
+    private static boolean isTeamsLauncherTrap(String lower) {
+        if (lower == null) {
+            return false;
+        }
+        return lower.contains("teams.microsoft.com/dl/launcher/")
+            || lower.contains("teams.live.com/dl/launcher/")
+            || lower.contains("teams.cloud.microsoft/dl/launcher/")
+            || lower.contains("teams.microsoft.com/downloads")
+            || lower.contains("teams.live.com/downloads")
+            || lower.contains("teams.cloud.microsoft/downloads")
+            || lower.contains("teams.microsoft.com/go")
+            || lower.contains("teams.live.com/go")
+            || lower.contains("aka.ms/getteams");
+    }
+
+    private static boolean isAuthOrTransientCallbackUrl(String lower) {
+        if (lower == null) {
+            return false;
+        }
+        return lower.contains("login.microsoftonline.com")
+            || lower.contains("login.live.com")
+            || lower.contains("login.microsoft.com")
+            || lower.contains("/kmsi")
+            || lower.contains("/oauth2/")
+            || lower.contains("code=")
+            || lower.contains("id_token=")
+            || lower.contains("session_state=")
+            || lower.startsWith("http://localhost")
+            || lower.startsWith("https://localhost")
+            || lower.startsWith("http://127.0.0.1")
+            || lower.startsWith("https://127.0.0.1")
+            || lower.contains("/dl/launcher/");
+    }
+
+    private static boolean isTeamsAppLoaded(String currentUrl) {
+        if (currentUrl == null) {
+            return false;
+        }
+        String lower = currentUrl.toLowerCase();
+        return (lower.startsWith("https://teams.cloud.microsoft")
+            || lower.startsWith("https://teams.live.com/v2"))
+            && !isTeamsLauncherTrap(lower);
+    }
+
+    private static boolean isMicrosoftAuthOrTeamsUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        String lower = url.toLowerCase();
+        return lower.contains("login.microsoftonline.com")
+            || lower.contains("login.live.com")
+            || lower.contains("login.microsoft.com")
+            || lower.contains("teams.cloud.microsoft")
+            || lower.contains("teams.microsoft.com")
+            || lower.contains("teams.live.com");
+    }
+
+    private static boolean isCleartextMicrosoftUrl(String lower) {
+        if (lower == null || !lower.startsWith("http://")) {
+            return false;
+        }
+        return lower.contains("teams.cloud.microsoft")
+            || lower.contains("teams.microsoft.com")
+            || lower.contains("teams.live.com")
+            || lower.contains("login.microsoftonline.com")
+            || lower.contains("login.live.com")
+            || lower.contains("login.microsoft.com")
+            || lower.contains(".office.com")
+            || lower.contains("://office.com");
+    }
+
+    private static void recoverWebViewToHome(
+        long accountId,
+        WebView view,
+        boolean isPopup,
+        String hintUrl
+    ) {
+        flushCookies();
+        String homeUrl = resolveHomeUrl(accountId, hintUrl);
+        if (isPopup) {
+            closePopup(view);
+            WebView owner = WEB_VIEWS.get(accountId);
+            if (owner != null) {
+                String cur = owner.getUrl();
+                if (cur == null || !isTeamsAppLoaded(cur)) {
+                    owner.loadUrl(homeUrl);
+                }
+            }
+        } else if (view != null) {
+            view.loadUrl(homeUrl);
+        }
     }
 
     private static boolean isBlockedMessengerPackage(String pkg) {
@@ -153,6 +270,7 @@ public final class OnyxWebViewHost {
 
     private static boolean handleOverrideUrl(
         Activity activity,
+        long accountId,
         WebView view,
         WebResourceRequest request,
         boolean isPopup
@@ -162,16 +280,27 @@ public final class OnyxWebViewHost {
         }
         String u = request.getUrl().toString();
         String lower = u.toLowerCase();
+        if (LOCAL_RESET_CACHE_URL.equals(lower)) {
+            if (view != null) {
+                view.clearCache(true);
+                flushCookies();
+                ERROR_RETRIES.put(accountId, 0);
+                view.loadUrl(resolveHomeUrl(accountId, u));
+            }
+            return true;
+        }
         if (lower.startsWith("http://")
             || lower.startsWith("https://")
             || lower.startsWith("about:")
             || lower.startsWith("blob:")
             || lower.startsWith("data:")
             || lower.startsWith("javascript:")) {
-            if (lower.contains("teams.microsoft.com/dl/launcher/")
-                || lower.contains("teams.live.com/dl/launcher/")
-                || lower.contains("teams.cloud.microsoft/dl/launcher/")) {
-                view.loadUrl("https://teams.cloud.microsoft/");
+            if (request.isForMainFrame() && isCleartextMicrosoftUrl(lower)) {
+                view.loadUrl("https://" + u.substring(7));
+                return true;
+            }
+            if (isTeamsLauncherTrap(lower)) {
+                recoverWebViewToHome(accountId, view, isPopup, u);
                 return true;
             }
             if (request.isForMainFrame()
@@ -179,11 +308,7 @@ public final class OnyxWebViewHost {
                     || lower.startsWith("https://localhost")
                     || lower.startsWith("http://127.0.0.1")
                     || lower.startsWith("https://127.0.0.1"))) {
-                if (isPopup) {
-                    closePopup(view);
-                } else {
-                    view.loadUrl(resolveHomeUrl(activeAccountId, u));
-                }
+                recoverWebViewToHome(accountId, view, isPopup, u);
                 return true;
             }
             return false;
@@ -194,7 +319,8 @@ public final class OnyxWebViewHost {
                 String pkg = parsed.getPackage();
                 String dataStr = parsed.getDataString();
                 String dataLower = dataStr != null ? dataStr.toLowerCase() : "";
-                if (!isBlockedMessengerPackage(pkg) && !isBlockedAppScheme(dataLower)) {
+                boolean blocked = isBlockedMessengerPackage(pkg) || isBlockedAppScheme(dataLower);
+                if (!blocked) {
                     if (tryLaunchIntent(activity, parsed)) {
                         if (isPopup && (view.getUrl() == null || "about:blank".equals(view.getUrl()))) {
                             closePopup(view);
@@ -205,27 +331,55 @@ public final class OnyxWebViewHost {
                 String fallback = parsed.getStringExtra("browser_fallback_url");
                 if (fallback != null) {
                     String fbLower = fallback.toLowerCase();
+                    if (isTeamsLauncherTrap(fbLower)) {
+                        recoverWebViewToHome(accountId, view, isPopup, fallback);
+                        return true;
+                    }
                     if (fbLower.startsWith("http://") || fbLower.startsWith("https://")) {
+                        if (isCleartextMicrosoftUrl(fbLower)) {
+                            fallback = "https://" + fallback.substring(7);
+                        }
                         view.loadUrl(fallback);
+                        return true;
                     }
                 }
+                if (("com.microsoft.teams".equals(pkg) || isTeamsScheme(dataLower) || request.isForMainFrame())
+                    && !isTeamsAppLoaded(view.getUrl())) {
+                    recoverWebViewToHome(accountId, view, isPopup, u);
+                }
             } catch (Throwable ignored) {
+                if (request.isForMainFrame() && !isTeamsAppLoaded(view.getUrl())) {
+                    recoverWebViewToHome(accountId, view, isPopup, u);
+                }
             }
             return true;
         }
         if (isBlockedAppScheme(lower)) {
+            if (isTeamsScheme(lower) && request.isForMainFrame() && !isTeamsAppLoaded(view.getUrl())) {
+                recoverWebViewToHome(accountId, view, isPopup, u);
+            }
+            return true;
+        }
+        if (lower.startsWith("urn:")) {
+            if (request.isForMainFrame() && !isTeamsAppLoaded(view.getUrl())) {
+                recoverWebViewToHome(accountId, view, isPopup, u);
+            }
             return true;
         }
         // Let Microsoft Authenticator, Duo, Okta, otpauth, mailto, and tel links launch their own apps.
+        boolean launched = false;
         if (request.isForMainFrame() || request.hasGesture()) {
             try {
                 Intent ext = new Intent(Intent.ACTION_VIEW, Uri.parse(u));
-                tryLaunchIntent(activity, ext);
-                if (isPopup && (view.getUrl() == null || "about:blank".equals(view.getUrl()))) {
+                launched = tryLaunchIntent(activity, ext);
+                if (isPopup && launched && (view.getUrl() == null || "about:blank".equals(view.getUrl()))) {
                     closePopup(view);
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (!launched && request.isForMainFrame() && !isTeamsAppLoaded(view.getUrl())) {
+            recoverWebViewToHome(accountId, view, isPopup, u);
         }
         return true;
     }
@@ -287,6 +441,7 @@ public final class OnyxWebViewHost {
             ws.setSupportZoom(true);
             ws.setBuiltInZoomControls(true);
             ws.setDisplayZoomControls(false);
+            ws.setCacheMode(WebSettings.LOAD_DEFAULT);
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
             if (ua != null) {
                 ws.setUserAgentString(ua);
@@ -347,28 +502,24 @@ public final class OnyxWebViewHost {
         final String desc
     ) {
         final String homeUrl = resolveHomeUrl(accountId, failingUrl);
+        final String failLower = failingUrl != null ? failingUrl.toLowerCase() : "";
         int retries = ERROR_RETRIES.containsKey(accountId) ? ERROR_RETRIES.get(accountId) : 0;
 
-        if (code == WebViewClient.ERROR_UNSUPPORTED_SCHEME) {
-            if (isPopup) {
+        if (isPopup) {
+            if (code == WebViewClient.ERROR_UNSUPPORTED_SCHEME
+                || code == WebViewClient.ERROR_REDIRECT_LOOP
+                || isAuthOrTransientCallbackUrl(failLower)) {
                 closePopup(view);
+                flushCookies();
+                WebView owner = WEB_VIEWS.get(accountId);
+                if (owner != null) {
+                    String cur = owner.getUrl();
+                    if (cur == null || !isTeamsAppLoaded(cur)) {
+                        owner.loadUrl(homeUrl);
+                    }
+                }
                 return;
             }
-            if (retries < 1) {
-                ERROR_RETRIES.put(accountId, retries + 1);
-                view.stopLoading();
-                view.loadUrl(homeUrl);
-                return;
-            }
-        }
-
-        if (code == WebViewClient.ERROR_REDIRECT_LOOP && retries < 1) {
-            ERROR_RETRIES.put(accountId, retries + 1);
-            view.stopLoading();
-            view.clearCache(true);
-            flushCookies();
-            view.loadUrl(homeUrl);
-            return;
         }
 
         final String retryTarget =
@@ -376,30 +527,46 @@ public final class OnyxWebViewHost {
                 ? failingUrl
                 : homeUrl;
 
-        if ((code == WebViewClient.ERROR_CONNECT
-                || code == WebViewClient.ERROR_TIMEOUT
-                || code == WebViewClient.ERROR_HOST_LOOKUP
-                || code == WebViewClient.ERROR_IO
-                || code == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE
-                || code == WebViewClient.ERROR_UNKNOWN)
-            && retries < 2) {
+        if (retries < 2) {
             ERROR_RETRIES.put(accountId, retries + 1);
+            flushCookies();
+            if (code == WebViewClient.ERROR_REDIRECT_LOOP || retries >= 1) {
+                view.clearCache(true);
+            }
+            final String recoveryTarget =
+                (code == WebViewClient.ERROR_UNSUPPORTED_SCHEME
+                    || code == WebViewClient.ERROR_REDIRECT_LOOP
+                    || retries >= 1
+                    || isAuthOrTransientCallbackUrl(failLower)
+                    || isTeamsLauncherTrap(failLower)
+                    || (!failLower.startsWith("https://") && !failLower.startsWith("http://")))
+                    ? homeUrl
+                    : retryTarget;
+            String busyHtml = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<style>body{margin:0;background:#0a0c0f;color:#e6edf3;font-family:sans-serif;"
+                + "display:flex;align-items:center;justify-content:center;min-height:100vh;}"
+                + ".box{text-align:center;color:#9fb0c0;font-size:15px;}</style></head>"
+                + "<body><div class='box'>Completing sign-in…</div></body></html>";
+            view.loadDataWithBaseURL(LOCAL_RECOVERY_BASE_URL, busyHtml, "text/html", "UTF-8", null);
             view.postDelayed(
                 new Runnable() {
                     @Override
                     public void run() {
                         try {
-                            view.loadUrl(retryTarget);
+                            PAGE_HAD_ERROR.remove(view);
+                            view.loadUrl(recoveryTarget);
                         } catch (Throwable ignored) {
                         }
                     }
                 },
-                1200L
+                900L
             );
             return;
         }
 
-        String safeDesc = escapeHtml((desc != null && !desc.isEmpty()) ? desc : "Page load failed");
+        String safeDesc = escapeHtml(
+            "Error " + code + ": " + ((desc != null && !desc.isEmpty()) ? desc : "Page load failed")
+        );
         String safeUrl = escapeHtml(failingUrl != null ? failingUrl : "");
         String safeRetry = escapeHtml(retryTarget);
         String safeHome = escapeHtml(homeUrl);
@@ -419,10 +586,11 @@ public final class OnyxWebViewHost {
             + "<p>" + safeDesc + "</p>"
             + "<p class='url'>" + safeUrl + "</p>"
             + "<div class='row'>"
-            + "<a class='primary' href='" + safeRetry + "'>Reload</a>"
-            + "<a class='secondary' href='" + safeHome + "'>Return to Home</a>"
+            + "<a class='primary' href='" + safeHome + "'>Open Home</a>"
+            + "<a class='secondary' href='" + safeRetry + "'>Reload</a>"
+            + "<a class='secondary' href='" + LOCAL_RESET_CACHE_URL + "'>Clear Cache &amp; Retry</a>"
             + "</div></div></body></html>";
-        view.loadDataWithBaseURL(homeUrl, html, "text/html", "UTF-8", null);
+        view.loadDataWithBaseURL(LOCAL_RECOVERY_BASE_URL, html, "text/html", "UTF-8", null);
     }
 
     private static boolean openPopup(
@@ -447,14 +615,26 @@ public final class OnyxWebViewHost {
         popup.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleOverrideUrl(activity, view, request, true);
+                return handleOverrideUrl(activity, accountId, view, request, true);
             }
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                PAGE_HAD_ERROR.remove(view);
+                if (url != null) {
+                    if (isMicrosoftAuthOrTeamsUrl(url)) {
+                        flushCookies();
+                    }
+                    if (isTeamsLauncherTrap(url.toLowerCase())) {
+                        view.stopLoading();
+                        recoverWebViewToHome(accountId, view, true, url);
+                        return;
+                    }
+                }
                 if (url != null
                     && (url.startsWith("https://") || url.startsWith("http://"))
+                    && !url.startsWith("https://onyxhub.local/")
                     && view.getVisibility() != View.VISIBLE) {
                     view.setVisibility(View.VISIBLE);
                     view.requestFocus();
@@ -465,8 +645,10 @@ public final class OnyxWebViewHost {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 flushCookies();
-                if (url != null
+                if (!Boolean.TRUE.equals(PAGE_HAD_ERROR.get(view))
+                    && url != null
                     && (url.startsWith("https://") || url.startsWith("http://"))
+                    && !url.startsWith("https://onyxhub.local/")
                     && !url.startsWith("data:")) {
                     ERROR_RETRIES.put(accountId, 0);
                 }
@@ -479,6 +661,7 @@ public final class OnyxWebViewHost {
                 WebResourceError error
             ) {
                 if (Build.VERSION.SDK_INT >= 23 && request != null && request.isForMainFrame()) {
+                    PAGE_HAD_ERROR.put(view, Boolean.TRUE);
                     int code = error != null ? error.getErrorCode() : WebViewClient.ERROR_UNKNOWN;
                     String desc = error != null && error.getDescription() != null
                         ? error.getDescription().toString()
@@ -490,6 +673,7 @@ public final class OnyxWebViewHost {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                PAGE_HAD_ERROR.remove(view);
                 closePopup(view);
                 return true;
             }
@@ -514,6 +698,7 @@ public final class OnyxWebViewHost {
         if (popup == null || !POPUPS.remove(popup)) {
             return;
         }
+        PAGE_HAD_ERROR.remove(popup);
         if (POPUPS.isEmpty()) {
             popupOwnerAccountId = -1L;
         }
@@ -555,15 +740,32 @@ public final class OnyxWebViewHost {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleOverrideUrl(activity, view, request, false);
+                return handleOverrideUrl(activity, accountId, view, request, false);
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                PAGE_HAD_ERROR.remove(view);
+                if (url != null) {
+                    if (isMicrosoftAuthOrTeamsUrl(url)) {
+                        flushCookies();
+                    }
+                    if (isTeamsLauncherTrap(url.toLowerCase())) {
+                        view.stopLoading();
+                        recoverWebViewToHome(accountId, view, false, url);
+                    }
+                }
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 flushCookies();
-                if (url != null
+                if (!Boolean.TRUE.equals(PAGE_HAD_ERROR.get(view))
+                    && url != null
                     && (url.startsWith("https://") || url.startsWith("http://"))
+                    && !url.startsWith("https://onyxhub.local/")
                     && !url.startsWith("data:")) {
                     ERROR_RETRIES.put(accountId, 0);
                 }
@@ -576,6 +778,7 @@ public final class OnyxWebViewHost {
                 WebResourceError error
             ) {
                 if (Build.VERSION.SDK_INT >= 23 && request != null && request.isForMainFrame()) {
+                    PAGE_HAD_ERROR.put(view, Boolean.TRUE);
                     int code = error != null ? error.getErrorCode() : WebViewClient.ERROR_UNKNOWN;
                     String desc = error != null && error.getDescription() != null
                         ? error.getDescription().toString()
@@ -587,6 +790,7 @@ public final class OnyxWebViewHost {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                PAGE_HAD_ERROR.remove(view);
                 WEB_VIEWS.remove(accountId);
                 try {
                     ViewGroup parent = (ViewGroup) view.getParent();
@@ -768,6 +972,7 @@ public final class OnyxWebViewHost {
             INITIAL_URLS.remove(accountId);
             ERROR_RETRIES.remove(accountId);
             if (wv != null) {
+                PAGE_HAD_ERROR.remove(wv);
                 WEB_VIEWS.remove(accountId);
                 try {
                     ViewGroup parent = (ViewGroup) wv.getParent();
@@ -841,6 +1046,7 @@ public final class OnyxWebViewHost {
         WEB_VIEWS.clear();
         INITIAL_URLS.clear();
         ERROR_RETRIES.clear();
+        PAGE_HAD_ERROR.clear();
         popupOwnerAccountId = -1L;
         container = null;
     }
