@@ -32,10 +32,15 @@ public final class PairingKeepAliveService extends Service {
         ensureNotificationChannel();
         Notification notification = buildNotification();
 
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(NOTIF_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIF_ID, notification);
+            }
+        } catch (Throwable err) {
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         if (wakeLock == null) {
@@ -81,6 +86,7 @@ public final class PairingKeepAliveService extends Service {
 
         builder
             .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setColor(0xFFE5192B)
             .setContentTitle("OnyxHub — Linking WhatsApp")
             .setContentText("Keeping connection active while you confirm in WhatsApp…")
             .setOngoing(true);
@@ -103,6 +109,11 @@ public final class PairingKeepAliveService extends Service {
         stopSelf();
     }
 
+    // Android 15 (API 35+) dataSync foreground-service timeout callback.
+    public void onTimeout(int startId, int fgsType) {
+        stopSelf();
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -118,10 +129,13 @@ public final class PairingKeepAliveService extends Service {
             }
         }
         wakeLock = null;
-        if (Build.VERSION.SDK_INT >= 24) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } else {
-            stopForeground(true);
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
         }
         super.onDestroy();
     }

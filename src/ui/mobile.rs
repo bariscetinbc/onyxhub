@@ -29,7 +29,7 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
     egui::Panel::bottom("mobile-bottom-nav")
         .resizable(false)
-        .exact_size(68.0)
+        .exact_size(76.0)
         .show_separator_line(false)
         .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
@@ -56,16 +56,16 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (tab, icon, label, badge) in tabs {
                     let selected = app.mobile_tab == tab;
-                    let (btn_r, resp) = ui.allocate_exact_size(vec2(col_w, 66.0), Sense::click());
+                    let (btn_r, resp) = ui.allocate_exact_size(vec2(col_w, 74.0), Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    let pill_c = pos2(btn_r.center().x, btn_r.top() + 23.0);
+                    let pill_c = pos2(btn_r.center().x, btn_r.top() + 26.0);
                     if selected {
-                        let pill_r = egui::Rect::from_center_size(pill_c, vec2(58.0, 30.0));
+                        let pill_r = egui::Rect::from_center_size(pill_c, vec2(64.0, 32.0));
                         ui.painter().rect_filled(
                             pill_r,
-                            CornerRadius::same(15),
+                            CornerRadius::same(16),
                             palette.accent_dim,
                         );
                     }
@@ -105,14 +105,15 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     }
 
                     ui.painter().text(
-                        pos2(btn_r.center().x, btn_r.top() + 51.0),
+                        pos2(btn_r.center().x, btn_r.top() + 56.0),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(if selected { 11.8 } else { 11.5 }),
+                        FontId::proportional(if selected { 12.2 } else { 11.8 }),
                         label_fg,
                     );
 
                     if resp.clicked() {
+                        crate::android_bridge::android_haptic(0);
                         if tab == MobileTab::Inbox {
                             if app.mobile_tab == MobileTab::Inbox
                                 && !app.mobile_show_conversation
@@ -1043,58 +1044,6 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     Vec::new()
                 };
 
-            if app.mobile_inbox_account.is_none() && query.is_empty() {
-                let mob_webapps: Vec<(u64, String, Color32, usize)> = app
-                    .accounts
-                    .iter()
-                    .filter(|a| a.enabled && a.provider.is_web_app())
-                    .map(|a| (a.id, a.name.clone(), a.color(), app.teams.unread_count(a.id)))
-                    .collect();
-                if !mob_webapps.is_empty() {
-                    let mut picked_web: Option<u64> = None;
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(14, 2))
-                        .show(ui, |ui| {
-                            ScrollArea::horizontal()
-                                .id_salt("mobile-unified-webapps")
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                )
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        for (wid, wname, wcol, wunread) in &mob_webapps {
-                                            let lbl = if *wunread > 0 {
-                                                format!("{wname} · {wunread}")
-                                            } else {
-                                                wname.clone()
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(lbl)
-                                                            .size(11.5)
-                                                            .color(palette.text),
-                                                    )
-                                                    .fill(palette.surface)
-                                                    .stroke(Stroke::new(1.0, *wcol))
-                                                    .corner_radius(CornerRadius::same(12)),
-                                                )
-                                                .clicked()
-                                            {
-                                                picked_web = Some(*wid);
-                                            }
-                                        }
-                                    });
-                                });
-                        });
-                    if let Some(wid) = picked_web {
-                        app.mobile_inbox_account = Some(wid);
-                        app.select_account(wid);
-                    }
-                }
-            }
-
             if app.chat_filter == ChatFilter::Unread && !rows.is_empty() {
                 Frame::new()
                     .inner_margin(Margin::symmetric(14, 2))
@@ -1542,7 +1491,11 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ui.allocate_exact_size(vec2(width, 76.0), Sense::click());
                             {
                                 let hover_t = if cfg!(target_os = "android") {
-                                    0.0
+                                    if resp.is_pointer_button_down_on() {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    }
                                 } else {
                                     ui.ctx().animate_bool_with_time(
                                         resp.id.with("mhov"),
@@ -1741,44 +1694,6 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
                                     badge_left = mr.left() - 6.0;
                                 }
-                                if multi_wa && mobile_inbox_account.is_none() {
-                                    let acc_tag: String = if acc.name.chars().count() > 10 {
-                                        let mut s: String = acc.name.chars().take(9).collect();
-                                        s.push('…');
-                                        s
-                                    } else {
-                                        acc.name.clone()
-                                    };
-                                    let tag_g = ui.painter().layout_no_wrap(
-                                        acc_tag,
-                                        FontId::proportional(10.0),
-                                        acc_color,
-                                    );
-                                    let tw = (tag_g.size().x + 10.0).clamp(24.0, 82.0);
-                                    let tr = egui::Rect::from_min_size(
-                                        pos2(badge_left - tw, rect.top() + 40.0),
-                                        vec2(tw, 19.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        tr,
-                                        CornerRadius::same(9),
-                                        Color32::from_rgba_unmultiplied(
-                                            acc_color.r(),
-                                            acc_color.g(),
-                                            acc_color.b(),
-                                            34,
-                                        ),
-                                    );
-                                    ui.painter().galley(
-                                        pos2(
-                                            tr.center().x - tag_g.size().x * 0.5,
-                                            tr.center().y - tag_g.size().y * 0.5,
-                                        ),
-                                        tag_g,
-                                        acc_color,
-                                    );
-                                    badge_left = tr.left() - 6.0;
-                                }
 
                                 let has_draft = !c.draft.trim().is_empty();
                                 let mut prev_x = text_left;
@@ -1857,7 +1772,10 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 }
                                 if focused && primary_down {
                                     if let (Some(start), Some(cur)) = (press_origin, latest_pos) {
-                                        if start.x > 36.0 && rect.contains(start) {
+                                        if start.x > 36.0
+                                            && start.x < rect.right() - 36.0
+                                            && rect.contains(start)
+                                        {
                                             let dx = cur.x - start.x;
                                             let dy = (cur.y - start.y).abs();
                                             if dx.abs() >= 16.0 && dx.abs() > dy * 1.4 {
@@ -2269,19 +2187,35 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                     let (_, safe_bottom) =
                         crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
-                    let sheet_w = (screen.width() - 16.0).min(460.0).max(200.0);
+                    let sheet_w = screen.width().min(520.0).max(200.0);
+                    let sheet_max_h = (screen.height() - safe_bottom - 64.0).max(200.0);
                     let mut close_sheet = false;
                     egui::Area::new(egui::Id::unique("mobile-chat-sheet-card"))
                         .order(egui::Order::Foreground)
-                        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(safe_bottom + 8.0)))
+                        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
                         .show(ui.ctx(), |ui| {
                             Frame::new()
                                 .fill(palette.overlay)
                                 .stroke(Stroke::new(1.0, palette.outline_strong))
-                                .corner_radius(CornerRadius::same(22))
-                                .inner_margin(Margin::symmetric(16, 12))
+                                .corner_radius(CornerRadius {
+                                    nw: 24,
+                                    ne: 24,
+                                    sw: 0,
+                                    se: 0,
+                                })
+                                .inner_margin(Margin {
+                                    left: 16,
+                                    right: 16,
+                                    top: 12,
+                                    bottom: (safe_bottom.round() as i8).saturating_add(14),
+                                })
                                 .show(ui, |ui| {
                                     ui.set_width((sheet_w - 34.0).max(160.0));
+                                    ScrollArea::vertical()
+                                        .id_salt("mobile-chat-sheet-scroll")
+                                        .max_height(sheet_max_h)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
                                     ui.vertical_centered(|ui| {
                                         let (hr, _) =
                                             ui.allocate_exact_size(vec2(38.0, 6.0), Sense::hover());
@@ -2586,6 +2520,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             ui.add_space(4.0);
                                         }
                                     }
+                                    });
                                 });
                         });
                     if close_sheet {

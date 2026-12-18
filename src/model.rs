@@ -900,6 +900,147 @@ pub fn app_data_dir() -> std::path::PathBuf {
     base.join("obsidian-chat")
 }
 
+/// Resolves a user-configured download folder safely across desktop and Android.
+/// Falls back to `app_data_dir()/downloads` when empty or when `~/` cannot be expanded
+/// (e.g. Android where `HOME` is unset and relative paths point into read-only `/`).
+pub fn resolve_download_dir(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return app_data_dir().join("downloads");
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+        return app_data_dir().join("downloads");
+    }
+    let candidate = std::path::PathBuf::from(trimmed);
+    if cfg!(target_os = "android") && !candidate.is_absolute() {
+        return app_data_dir().join("downloads");
+    }
+    candidate
+}
+
+/// Creates a directory (and parents) with owner-only `0o700` permissions on Unix.
+pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Atomically creates/writes a private file with `0o600` permissions BEFORE writing bytes
+/// on Unix (preventing any world-readable window) and fsyncs before returning.
+pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    let _ = file.sync_all();
+    Ok(())
+}
+
+/// Hashes an App Lock PIN with a random 16-byte salt using PBKDF2-HMAC-SHA256
+/// so the passcode is never stored in plain text inside `state.json`.
+pub fn hash_app_lock_pin(pin: &str) -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let clean = pin.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.starts_with("pbkdf2$") {
+        return clean.to_owned();
+    }
+    let mut salt = [0u8; 16];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut salt);
+    let mut out = [0u8; 32];
+    let iters = std::num::NonZeroU32::MIN.saturating_add(199_999);
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        clean.as_bytes(),
+        &mut out,
+    );
+    format!("pbkdf2${}${}", hex_encode(&salt), hex_encode(&out))
+}
+
+/// Verifies a user-entered App Lock PIN against either a hashed (`pbkdf2$...`)
+/// or legacy plaintext stored PIN using constant-time comparison.
+pub fn verify_app_lock_pin(stored: &str, entered: &str) -> bool {
+    let stored = stored.trim();
+    if stored.is_empty() {
+        return true;
+    }
+    if let Some(rest) = stored.strip_prefix("pbkdf2$") {
+        let Some((salt_hex, hash_hex)) = rest.split_once('$') else {
+            return false;
+        };
+        let (Some(salt), Some(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+            return false;
+        };
+        if expected.len() != 32 {
+            return false;
+        }
+        let iters = std::num::NonZeroU32::MIN.saturating_add(199_999);
+        return ring::pbkdf2::verify(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            entered.trim().as_bytes(),
+            &expected,
+        )
+        .is_ok();
+    }
+    // Legacy plaintext fallback (constant-time length+byte check)
+    let a = stored.as_bytes();
+    let b = entered.trim().as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationTone {
     #[default]

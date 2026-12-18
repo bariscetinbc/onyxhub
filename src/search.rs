@@ -571,16 +571,27 @@ fn find_first_phone(s: &str) -> Option<(usize, usize, String, String)> {
 
 /// Finds the earliest URL, email address, or `+...` international phone number in `line`.
 pub fn find_next_entity(line: &str) -> Option<(usize, usize, InlineEntity)> {
-    let url_hit = line
-        .find("https://")
-        .or_else(|| line.find("http://"))
-        .and_then(|start| {
+    let url_hit = {
+        let mut cursor = 0usize;
+        let mut found = None;
+        while cursor < line.len() {
+            let slice = &line[cursor..];
+            let next_https = slice.find("https://").map(|o| cursor + o);
+            let next_http = slice.find("http://").map(|o| cursor + o);
+            let Some(start) = (match (next_https, next_http) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                break;
+            };
             let after = &line[start..];
             let end_rel = after.find(char::is_whitespace).unwrap_or(after.len());
             let raw = &after[..end_rel];
             let cleaned = clean_trailing_punct(raw);
-            (cleaned.len() > 10).then(|| {
-                (
+            if cleaned.len() > 10 {
+                found = Some((
                     start,
                     start + cleaned.len(),
                     InlineEntity {
@@ -588,9 +599,13 @@ pub fn find_next_entity(line: &str) -> Option<(usize, usize, InlineEntity)> {
                         display: cleaned.to_owned(),
                         action_url: cleaned.to_owned(),
                     },
-                )
-            })
-        });
+                ));
+                break;
+            }
+            cursor = start + end_rel.max(1);
+        }
+        found
+    };
 
     let email_hit = find_first_email(line).map(|(start, end, email)| {
         (

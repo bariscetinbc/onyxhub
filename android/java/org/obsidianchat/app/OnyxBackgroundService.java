@@ -34,8 +34,10 @@ public final class OnyxBackgroundService extends Service {
     private static final int RESTART_REQ_CODE = 1009;
 
     private static volatile boolean sRunning = false;
+    private volatile boolean mTimedOut = false;
+    private volatile boolean mStartFailed = false;
     private static final AtomicBoolean sNativeBooted = new AtomicBoolean(false);
-    private static final AtomicInteger sMsgNotifSeq = new AtomicInteger(3000);
+    private static final AtomicInteger sMsgNotifSeq = new AtomicInteger(0);
 
     private static native void nativeStartBackgroundSync(Context appContext, String dataDir);
 
@@ -55,7 +57,7 @@ public final class OnyxBackgroundService extends Service {
         appCtx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
-            .commit();
+            .apply();
         if (enabled) {
             startServiceIfAllowed(appCtx);
         } else {
@@ -165,7 +167,7 @@ public final class OnyxBackgroundService extends Service {
 
     private static PendingIntent buildRestartPendingIntent(Context ctx) {
         Context appCtx = ctx.getApplicationContext();
-        Intent restartIntent = new Intent(appCtx, OnyxBootReceiver.class);
+        Intent restartIntent = new Intent(appCtx, OnyxRestartReceiver.class);
         restartIntent.setAction(ACTION_RESTART_BG);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 23) {
@@ -176,6 +178,11 @@ public final class OnyxBackgroundService extends Service {
 
     private static void scheduleRestartIfEnabled(Context ctx, long delayMs) {
         if (ctx == null || !isEnabled(ctx)) {
+            return;
+        }
+        // On Android 12+, starting a foreground service from a background alarm is blocked
+        // unless battery optimizations are ignored; avoid triggering FGS crash loops.
+        if (Build.VERSION.SDK_INT >= 31 && !isIgnoringBatteryOptimizations(ctx)) {
             return;
         }
         try {
@@ -250,13 +257,23 @@ public final class OnyxBackgroundService extends Service {
             }
         }
 
-        int notifId = sMsgNotifSeq.getAndIncrement();
+        int notifId;
+        if (accountId > 0 && (chatId > 0 || !safeJid.isEmpty())) {
+            int h = 17;
+            h = 31 * h + (int) (accountId ^ (accountId >>> 32));
+            h = 31 * h + (int) (chatId ^ (chatId >>> 32));
+            h = 31 * h + safeJid.hashCode();
+            notifId = 3000 + ((h & 0x7FFFFFFF) % 10000);
+        } else {
+            notifId = 3000 + ((sMsgNotifSeq.getAndIncrement() & 0x7FFFFFFF) % 64);
+        }
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(appCtx, MSG_CHANNEL_ID)
             : new Notification.Builder(appCtx);
 
         builder
             .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setColor(0xFFE5192B)
             .setContentTitle(title != null ? title : "OnyxHub")
             .setContentText(body != null ? body : "New message")
             .setAutoCancel(true);
@@ -311,7 +328,10 @@ public final class OnyxBackgroundService extends Service {
             builder.setContentIntent(pi);
         }
 
-        nm.notify(notifId, builder.build());
+        try {
+            nm.notify(notifId, builder.build());
+        } catch (Throwable ignored) {
+        }
     }
 
     private static PendingIntent buildLaunchPendingIntent(Context ctx) {
@@ -328,6 +348,8 @@ public final class OnyxBackgroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        mTimedOut = false;
+        mStartFailed = false;
         ensureBackgroundChannel();
         Notification notification = buildForegroundNotification();
 
@@ -344,10 +366,14 @@ public final class OnyxBackgroundService extends Service {
                 try {
                     startForeground(BG_NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                 } catch (Throwable ignored) {
+                    mStartFailed = true;
+                    sRunning = false;
                     stopSelf();
                     return START_NOT_STICKY;
                 }
             } else {
+                mStartFailed = true;
+                sRunning = false;
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -406,6 +432,7 @@ public final class OnyxBackgroundService extends Service {
 
         builder
             .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setColor(0xFFE5192B)
             .setContentTitle("OnyxHub")
             .setContentText("Connected in background to receive messages")
             .setOngoing(true);
@@ -427,20 +454,30 @@ public final class OnyxBackgroundService extends Service {
 
     @Override
     public void onTimeout(int startId) {
+        mTimedOut = true;
         sRunning = false;
-        scheduleRestartIfEnabled(this, 3000L);
+        stopSelf();
+    }
+
+    // Android 15 (API 35+) dataSync / remoteMessaging foreground-service timeout callback.
+    public void onTimeout(int startId, int fgsType) {
+        mTimedOut = true;
+        sRunning = false;
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
         sRunning = false;
-        if (Build.VERSION.SDK_INT >= 24) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } else {
-            stopForeground(true);
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
         }
-        if (isEnabled(this)) {
+        if (isEnabled(this) && !mTimedOut && !mStartFailed) {
             scheduleRestartIfEnabled(this, 3000L);
         }
         super.onDestroy();

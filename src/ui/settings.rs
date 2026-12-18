@@ -534,8 +534,10 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             {
                 app.open_new_account_modal();
             }
-            if ui.button("Open Accounts Grid").clicked() {
-                app.set_view(MainView::AccountsGrid);
+            if !cfg!(target_os = "android") && ui.ctx().content_rect().width() >= 680.0 {
+                if ui.button("Open Accounts Grid").clicked() {
+                    app.set_view(MainView::AccountsGrid);
+                }
             }
         });
 
@@ -1696,22 +1698,36 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
         let narrow = ui.available_width() < 420.0;
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Lock passcode")
+                RichText::new("New passcode")
                     .size(12.5)
                     .color(palette.secondary),
             );
+            ui.add(
+                TextEdit::singleline(&mut app.lock_pin_input)
+                    .password(true)
+                    .hint_text(if app.settings.app_lock_pin.is_empty() {
+                        "Set PIN…"
+                    } else {
+                        "•••• (change PIN)"
+                    })
+                    .desired_width(135.0),
+            );
             if ui
-                .add(
-                    TextEdit::singleline(&mut app.settings.app_lock_pin)
-                        .password(true)
-                        .desired_width(130.0),
-                )
-                .changed()
+                .button("Save PIN")
+                .clicked()
             {
-                app.dirty = true;
+                let clean = app.lock_pin_input.trim().to_owned();
+                if clean.len() >= 4 {
+                    app.settings.app_lock_pin = crate::model::hash_app_lock_pin(&clean);
+                    app.lock_pin_input.clear();
+                    app.dirty = true;
+                    app.push_toast("Passcode Updated", "App Lock passcode saved securely.", "Security");
+                } else {
+                    app.push_toast("Passcode Too Short", "Use at least 4 characters for your passcode.", "Security");
+                }
             }
             if ui
-                .button(if narrow {
+                .button(if narrow || cfg!(target_os = "android") {
                     "Lock Now"
                 } else {
                     "Lock Window Now (Ctrl+L)"
@@ -1759,14 +1775,16 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 }
             }
         });
-        toggle_row(
-            ui,
-            palette,
-            "Privacy Blur Mode (Ctrl+B)",
-            "Obscure chat names, previews, and messages until you hover over them — ideal when sharing your screen.",
-            &mut app.settings.privacy_blur,
-            &mut app.dirty,
-        );
+        if !cfg!(target_os = "android") {
+            toggle_row(
+                ui,
+                palette,
+                "Privacy Blur Mode (Ctrl+B)",
+                "Obscure chat names, previews, and messages until you hover over them — ideal when sharing your screen.",
+                &mut app.settings.privacy_blur,
+                &mut app.dirty,
+            );
+        }
         let prev_send_read = app.settings.send_read_receipts;
         toggle_row(
             ui,
@@ -2206,15 +2224,19 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 .color(palette.text),
         );
         ui.label(
-            RichText::new(
-                "A fast native Rust multi-account messaging client with an ultra-dark obsidian interface, live WhatsApp sync, and desktop tray integration.",
-            )
+            RichText::new(if cfg!(target_os = "android") {
+                "A fast native multi-account messaging app with an ultra-dark obsidian interface and live WhatsApp sync."
+            } else {
+                "A fast native Rust multi-account messaging client with an ultra-dark obsidian interface, live WhatsApp sync, and desktop tray integration."
+            })
             .size(12.5)
             .color(palette.secondary),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Keyboard Shortcuts (Ctrl+/)").clicked() {
-                app.shortcuts_open = true;
+            if !cfg!(target_os = "android") {
+                if ui.button("Keyboard Shortcuts (Ctrl+/)").clicked() {
+                    app.shortcuts_open = true;
+                }
             }
             let checking = matches!(
                 app.update_state,

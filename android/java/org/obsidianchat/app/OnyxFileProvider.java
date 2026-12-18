@@ -1,5 +1,6 @@
 package org.obsidianchat.app;
 
+import android.content.ClipData;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
@@ -81,6 +82,7 @@ public final class OnyxFileProvider extends ContentProvider {
             String safeMime = (mime != null && !mime.isEmpty()) ? mime : guessMimeForName(file.getName());
             Intent viewIntent = new Intent(Intent.ACTION_VIEW);
             viewIntent.setDataAndType(contentUri, safeMime);
+            viewIntent.setClipData(ClipData.newRawUri("", contentUri));
             viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             Intent chooser = Intent.createChooser(viewIntent, file.getName());
             chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -89,6 +91,24 @@ public final class OnyxFileProvider extends ContentProvider {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isAllowedFilesSubpath(File filesRoot, File canonicalFile) throws IOException {
+        String filePath = canonicalFile.getPath();
+        String[] allowedDirs = new String[]{
+            "obsidian-chat" + File.separator + "media_cache",
+            "obsidian-chat" + File.separator + "voice_recordings",
+            "obsidian-chat" + File.separator + "downloads",
+            "shared_inbox"
+        };
+        for (String sub : allowedDirs) {
+            File base = new File(filesRoot, sub).getCanonicalFile();
+            String prefix = base.getPath() + File.separator;
+            if (filePath.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Uri buildContentUriForFile(Context ctx, File canonicalFile) throws IOException {
@@ -101,6 +121,9 @@ public final class OnyxFileProvider extends ContentProvider {
         String filesPrefix = filesRoot.getPath() + File.separator;
         String cachePrefix = cacheRoot.getPath() + File.separator;
         if (filePath.startsWith(filesPrefix)) {
+            if (!isAllowedFilesSubpath(filesRoot, canonicalFile)) {
+                return null;
+            }
             rootTag = "files";
             rootPrefix = filesPrefix;
         } else if (filePath.startsWith(cachePrefix)) {
@@ -163,6 +186,9 @@ public final class OnyxFileProvider extends ContentProvider {
             if (!target.getPath().startsWith(prefix) || !target.isFile()) {
                 throw new FileNotFoundException("File outside allowed directory");
             }
+            if ("files".equals(first) && !isAllowedFilesSubpath(baseDir, target)) {
+                throw new FileNotFoundException("Private file access denied");
+            }
             return target;
         } catch (IOException e) {
             throw new FileNotFoundException(e.getMessage());
@@ -171,13 +197,19 @@ public final class OnyxFileProvider extends ContentProvider {
 
     private static String guessMimeForName(String name) {
         String lower = name != null ? name.toLowerCase() : "";
-        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".webp")) return "image/webp";
         if (lower.endsWith(".gif")) return "image/gif";
-        if (lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")) return "video/*";
-        if (lower.endsWith(".mp3") || lower.endsWith(".ogg") || lower.endsWith(".m4a")) return "audio/*";
+        if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".3gp")) return "video/3gpp";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".ogg") || lower.endsWith(".opus")) return "audio/ogg";
+        if (lower.endsWith(".m4a") || lower.endsWith(".aac")) return "audio/mp4";
+        if (lower.endsWith(".wav")) return "audio/wav";
         if (lower.endsWith(".pdf")) return "application/pdf";
         if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".json")) return "text/plain";
         return "application/octet-stream";
@@ -213,24 +245,19 @@ public final class OnyxFileProvider extends ContentProvider {
         String[] cols = (projection != null && projection.length > 0)
             ? projection
             : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
-        String[] cleanCols = new String[cols.length];
-        Object[] values = new Object[cols.length];
-        int count = 0;
-        for (String col : cols) {
+        String[] outCols = new String[cols.length];
+        Object[] outVals = new Object[cols.length];
+        for (int i = 0; i < cols.length; i++) {
+            String col = cols[i] != null ? cols[i] : "";
+            outCols[i] = col;
             if (OpenableColumns.DISPLAY_NAME.equals(col)) {
-                cleanCols[count] = OpenableColumns.DISPLAY_NAME;
-                values[count] = target.getName();
-                count++;
+                outVals[i] = target.getName();
             } else if (OpenableColumns.SIZE.equals(col)) {
-                cleanCols[count] = OpenableColumns.SIZE;
-                values[count] = target.length();
-                count++;
+                outVals[i] = target.length();
+            } else {
+                outVals[i] = null;
             }
         }
-        String[] outCols = new String[count];
-        Object[] outVals = new Object[count];
-        System.arraycopy(cleanCols, 0, outCols, 0, count);
-        System.arraycopy(values, 0, outVals, 0, count);
         MatrixCursor cursor = new MatrixCursor(outCols, 1);
         cursor.addRow(outVals);
         return cursor;

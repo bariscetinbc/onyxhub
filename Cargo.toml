@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-chat"
-version = "3.2.5"
+version = "3.3.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/bariscetinbc/onyxhub"
@@ -96,10 +96,6 @@ name = "com.whatsapp.w4b"
 label = "OnyxHub"
 icon = "@mipmap/ic_launcher"
 theme = "@style/Theme.ObsidianChat"
-
-[package.metadata.android.signing.release]
-path = "release.keystore"
-keystore_password = "obsidianchat-release"
 
 [profile.dev]
 debug = "line-tables-only"

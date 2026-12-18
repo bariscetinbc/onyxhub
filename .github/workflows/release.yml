@@ -49,8 +49,11 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -64,13 +67,19 @@ jobs:
           rsvg-convert -w 256 -h 256 packaging/obsidian-chat.svg -o dist/onyxhub-256.png
 
       - name: Package Linux tar.gz
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist/onyxhub-linux-x86_64
           cp target/release/onyxhub dist/onyxhub-linux-x86_64/
           cp LICENSE README.md CHANGELOG.md dist/onyxhub-linux-x86_64/
-          tar -C dist -czf "dist/onyxhub-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" onyxhub-linux-x86_64
+          cp packaging/obsidian-chat.svg dist/onyxhub-linux-x86_64/onyxhub.svg
+          cp dist/onyxhub-256.png dist/onyxhub-linux-x86_64/onyxhub.png
+          tar -C dist -czf "dist/onyxhub-${RELEASE_TAG}-linux-x86_64.tar.gz" onyxhub-linux-x86_64
 
       - name: Package Linux AppImage
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps AppDir/usr/share/icons/hicolor/256x256/apps
           cp target/release/onyxhub AppDir/usr/bin/onyxhub
@@ -92,12 +101,13 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir \
-            "dist/onyxhub-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage"
+            "dist/onyxhub-${RELEASE_TAG}-linux-x86_64.AppImage"
 
       - name: Package Linux .deb (Debian / Ubuntu)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
-          TAG="${{ steps.meta.outputs.tag }}"
           DEB_DIR="deb-pkg"
           mkdir -p \
             "$DEB_DIR/DEBIAN" \
@@ -129,9 +139,10 @@ jobs:
             "dist/onyxhub-${TAG}-linux-amd64.deb"
 
       - name: Package Linux .rpm (Fedora / openSUSE / RHEL)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
-          TAG="${{ steps.meta.outputs.tag }}"
           TOPDIR="$(pwd)/rpmbuild"
           mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
           cat > "$TOPDIR/SPECS/onyxhub.spec" << EOF
@@ -174,8 +185,9 @@ jobs:
           cp "$RPM_FILE" "dist/onyxhub-${TAG}-linux-x86_64.rpm"
 
       - name: Package Linux .flatpak bundle
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive flathub org.gnome.Platform//47
           rm -rf flatpak-build flatpak-repo
@@ -231,9 +243,12 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.event.inputs.tag }}"
-          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $tag = $env:INPUT_TAG
+          if (-not $tag) { $tag = $env:REF_NAME }
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows release binary
@@ -241,12 +256,15 @@ jobs:
 
       - name: Package Windows zip
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force -Path dist\onyxhub-windows-x86_64 | Out-Null
           Copy-Item target\release\onyxhub.exe dist\onyxhub-windows-x86_64\
+          Copy-Item packaging\onyxhub.ico dist\onyxhub-windows-x86_64\
           Copy-Item LICENSE, README.md, CHANGELOG.md dist\onyxhub-windows-x86_64\
           Compress-Archive -Path dist\onyxhub-windows-x86_64\* `
-            -DestinationPath "dist\onyxhub-${{ steps.meta.outputs.tag }}-windows-x86_64.zip"
+            -DestinationPath "dist\onyxhub-$($env:RELEASE_TAG)-windows-x86_64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -274,22 +292,42 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build macOS release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package macOS .app archive
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           APP_DIR="dist/OnyxHub.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/onyxhub" "$APP_DIR/Contents/MacOS/onyxhub"
+          cp "target/${MATRIX_TARGET}/release/onyxhub" "$APP_DIR/Contents/MacOS/onyxhub"
           chmod +x "$APP_DIR/Contents/MacOS/onyxhub"
           cp LICENSE README.md CHANGELOG.md "$APP_DIR/Contents/Resources/"
-          VERSION="${{ steps.meta.outputs.tag }}"
-          VERSION="${VERSION#v}"
+          ICONSET_DIR="dist/OnyxHub.iconset"
+          rm -rf "$ICONSET_DIR"
+          mkdir -p "$ICONSET_DIR"
+          sips -z 16 16     packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+          sips -z 32 32     packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+          sips -z 64 64     packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+          sips -z 256 256   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+          sips -z 512 512   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+          cp packaging/onyxhub-1024.png "$ICONSET_DIR/icon_512x512@2x.png"
+          iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/OnyxHub.icns"
+          VERSION="${RELEASE_TAG#v}"
           cat > "$APP_DIR/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -307,6 +345,8 @@ jobs:
             <string>${VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>onyxhub</string>
+            <key>CFBundleIconFile</key>
+            <string>OnyxHub</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>NSHighResolutionCapable</key>
@@ -314,7 +354,7 @@ jobs:
           </dict>
           </plist>
           EOF
-          tar -C dist -czf "dist/onyxhub-${{ steps.meta.outputs.tag }}-macos-${{ matrix.label }}.tar.gz" "OnyxHub.app"
+          tar -C dist -czf "dist/onyxhub-${RELEASE_TAG}-macos-${MATRIX_LABEL}.tar.gz" "OnyxHub.app"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -338,12 +378,16 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build Android arm64 APK
         env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -356,7 +400,7 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
           trap 'rm -f release.keystore' EXIT
           bash scripts/build_android_apk.sh
-          OUT_APK="dist/onyxhub-${{ steps.meta.outputs.tag }}-android-arm64.apk"
+          OUT_APK="dist/onyxhub-${RELEASE_TAG}-android-arm64.apk"
           cp dist/onyxhub-android-arm64.apk "$OUT_APK"
           "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --verbose "$OUT_APK"
 
@@ -381,8 +425,11 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          (cd release-assets && sha256sum -- * > SHA256SUMS.txt)
           SECTION=""
           if [ -f CHANGELOG.md ]; then
             SECTION=$(awk -v tag="$TAG" '

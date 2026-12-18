@@ -86,9 +86,9 @@ fn show_sheet_or_window(
             *open = false;
         }
         let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
-        let outer_max_w = (screen.width() - 16.0).min(max_w.max(440.0)).max(180.0);
+        let outer_max_w = screen.width().min(max_w.max(520.0)).max(180.0);
         let sheet_w = (outer_max_w - 34.0).max(140.0);
-        let avail_h = (screen.height() - safe_top - safe_bottom - 16.0 - 26.0).max(120.0);
+        let avail_h = (screen.height() - safe_top - safe_bottom - 48.0).max(120.0);
         let sheet_h = avail_h.min((max_h + 72.0).max(300.0));
         let mut close_btn = false;
         Window::new(title)
@@ -97,14 +97,24 @@ fn show_sheet_or_window(
             .collapsible(false)
             .resizable(false)
             .movable(false)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(safe_bottom + 8.0)))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
             .fixed_size(vec2(sheet_w, sheet_h))
             .frame(
                 Frame::new()
                     .fill(fill)
                     .stroke(Stroke::new(1.0, palette.outline_strong))
-                    .corner_radius(CornerRadius::same(22))
-                    .inner_margin(Margin::symmetric(16, 12)),
+                    .corner_radius(CornerRadius {
+                        nw: 24,
+                        ne: 24,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 12,
+                        bottom: (safe_bottom.round() as i8).saturating_add(14),
+                    }),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
@@ -2084,19 +2094,30 @@ fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
                                 },
                             );
                         });
-                        if app.settings.notify_show_preview {
-                            let prev_w = (ui.available_width() - 4.0).max(80.0);
-                            let (pr, _) =
-                                ui.allocate_exact_size(vec2(prev_w, 18.0), Sense::hover());
-                            crate::emoji::paint_singleline_with_emoji(
-                                ui.painter(),
-                                ui.ctx(),
-                                pr.min,
-                                prev_w,
-                                &toast.body,
-                                FontId::proportional(12.0),
-                                palette.secondary,
-                            );
+                        if reply_target.is_none() || app.settings.notify_show_preview {
+                            if reply_target.is_none() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&toast.body)
+                                            .size(12.0)
+                                            .color(palette.secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                let prev_w = (ui.available_width() - 4.0).max(80.0);
+                                let (pr, _) =
+                                    ui.allocate_exact_size(vec2(prev_w, 18.0), Sense::hover());
+                                crate::emoji::paint_singleline_with_emoji(
+                                    ui.painter(),
+                                    ui.ctx(),
+                                    pr.min,
+                                    prev_w,
+                                    &toast.body,
+                                    FontId::proportional(12.0),
+                                    palette.secondary,
+                                );
+                            }
                         }
                         if let Some((aid, cid)) = reply_target {
                             ui.add_space(6.0);
@@ -2169,7 +2190,7 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(4, 7, 10, 246),
+                Color32::from_rgb(4, 7, 10),
             );
             let (safe_top, safe_bottom) =
                 crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
@@ -2306,21 +2327,74 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                                                 )
                                                 .clicked();
                                         if submit {
-                                            if app.lock_pin_input == app.settings.app_lock_pin
-                                                || app.settings.app_lock_pin.is_empty()
-                                            {
-                                                app.locked = false;
-                                                app.lock_pin_input.clear();
-                                                app.lock_error = None;
-                                                app.biometric_auto_prompted = false;
-                                                app.last_activity_at = std::time::Instant::now();
-                                                crate::android_bridge::sync_ime_text("", 0);
-                                                crate::android_bridge::android_cancel_biometric_unlock();
-                                            } else {
-                                                app.lock_pin_input.clear();
-                                                app.lock_error =
-                                                    Some("Incorrect passcode".to_owned());
-                                                crate::android_bridge::sync_ime_text("", 0);
+                                            let now_inst = std::time::Instant::now();
+                                            if let Some(until) = app.lock_cooldown_until {
+                                                if now_inst < until {
+                                                    let secs = until
+                                                        .saturating_duration_since(now_inst)
+                                                        .as_secs()
+                                                        .max(1);
+                                                    app.lock_pin_input.clear();
+                                                    app.lock_error = Some(format!(
+                                                        "Too many attempts. Try again in {secs}s."
+                                                    ));
+                                                    crate::android_bridge::sync_ime_text("", 0);
+                                                    ctx.request_repaint_after(
+                                                        std::time::Duration::from_secs(1),
+                                                    );
+                                                } else {
+                                                    app.lock_cooldown_until = None;
+                                                    app.lock_failed_attempts = 0;
+                                                }
+                                            }
+                                            if app.lock_cooldown_until.is_none() {
+                                                if crate::model::verify_app_lock_pin(
+                                                    &app.settings.app_lock_pin,
+                                                    &app.lock_pin_input,
+                                                ) {
+                                                    if !app.settings.app_lock_pin.is_empty()
+                                                        && !app
+                                                            .settings
+                                                            .app_lock_pin
+                                                            .starts_with("pbkdf2$")
+                                                    {
+                                                        app.settings.app_lock_pin =
+                                                            crate::model::hash_app_lock_pin(
+                                                                &app.lock_pin_input,
+                                                            );
+                                                        app.dirty = true;
+                                                    }
+                                                    app.locked = false;
+                                                    app.lock_failed_attempts = 0;
+                                                    app.lock_cooldown_until = None;
+                                                    app.lock_pin_input.clear();
+                                                    app.lock_error = None;
+                                                    app.biometric_auto_prompted = false;
+                                                    app.last_activity_at = now_inst;
+                                                    crate::live::set_bg_app_locked(false);
+                                                    crate::android_bridge::sync_ime_text("", 0);
+                                                    crate::android_bridge::android_cancel_biometric_unlock();
+                                                } else {
+                                                    app.lock_failed_attempts =
+                                                        app.lock_failed_attempts.saturating_add(1);
+                                                    app.lock_pin_input.clear();
+                                                    if app.lock_failed_attempts >= 5 {
+                                                        app.lock_cooldown_until = Some(
+                                                            now_inst
+                                                                + std::time::Duration::from_secs(30),
+                                                        );
+                                                        app.lock_error = Some(
+                                                            "Too many attempts. Wait 30s before retrying."
+                                                                .to_owned(),
+                                                        );
+                                                    } else {
+                                                        app.lock_error = Some(format!(
+                                                            "Incorrect passcode ({}/5)",
+                                                            app.lock_failed_attempts
+                                                        ));
+                                                    }
+                                                    crate::android_bridge::sync_ime_text("", 0);
+                                                }
                                             }
                                         }
                                         if let Some(err) = &app.lock_error {
@@ -4026,9 +4100,18 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                 }
                             }
                         } else if !current.is_video {
-                            let failed = (!path_exists && current.spec.is_none())
-                                || (path_exists
-                                    && app.media_textures.get(&current.path) == Some(&None));
+                            let is_inflight = current.wa_id.as_deref().is_some_and(|w| {
+                                app.media_auto_inflight
+                                    .contains(&(lb_snapshot.account_id, w.to_owned()))
+                            });
+                            let dl_failed = current.wa_id.as_deref().is_some_and(|w| {
+                                app.media_auto_failed_at
+                                    .contains_key(&(lb_snapshot.account_id, w.to_owned()))
+                            });
+                            let failed = !is_inflight
+                                && (tex_failed
+                                    || dl_failed
+                                    || (!path_exists && current.spec.is_none()));
                             ui.painter().text(
                                 media_box.center(),
                                 Align2::CENTER_CENTER,
@@ -4431,17 +4514,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         .and_then(|s| s.to_str())
                         .unwrap_or(default_name)
                         .to_owned();
-                    let raw_dir = app.settings.download_folder.trim();
-                    let dir = if raw_dir.is_empty() {
-                        crate::model::app_data_dir().join("downloads")
-                    } else if let Some(rest) = raw_dir.strip_prefix("~/") {
-                        std::env::var_os("HOME")
-                            .or_else(|| std::env::var_os("USERPROFILE"))
-                            .map(|h| std::path::PathBuf::from(h).join(rest))
-                            .unwrap_or_else(|| std::path::PathBuf::from(raw_dir))
-                    } else {
-                        std::path::PathBuf::from(raw_dir)
-                    };
+                    let dir = crate::model::resolve_download_dir(&app.settings.download_folder);
                     if let Err(err) = std::fs::create_dir_all(&dir) {
                         app.push_toast(
                             "Save Failed",

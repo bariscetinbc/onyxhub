@@ -1,58 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
     <linearGradient id="rimGlow" x1="18%" y1="4%" x2="82%" y2="96%">
-      <stop offset="0%" stop-color="#6cfce0"/>
-      <stop offset="50%" stop-color="#00c89c"/>
-      <stop offset="100%" stop-color="#009e7d"/>
+      <stop offset="0%" stop-color="#ff6675"/>
+      <stop offset="50%" stop-color="#e5192b"/>
+      <stop offset="100%" stop-color="#9e0b1a"/>
     </linearGradient>
     <linearGradient id="facetTopLeft" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#283e4e"/>
-      <stop offset="100%" stop-color="#192935"/>
+      <stop offset="0%" stop-color="#22191d"/>
+      <stop offset="100%" stop-color="#130f12"/>
     </linearGradient>
     <linearGradient id="facetRight" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0f3430"/>
-      <stop offset="100%" stop-color="#081a1e"/>
+      <stop offset="0%" stop-color="#240c10"/>
+      <stop offset="100%" stop-color="#0b0709"/>
     </linearGradient>
     <linearGradient id="coreGrad" x1="20%" y1="0%" x2="80%" y2="100%">
-      <stop offset="0%" stop-color="#3cecc2"/>
-      <stop offset="52%" stop-color="#00b892"/>
-      <stop offset="100%" stop-color="#046a56"/>
+      <stop offset="0%" stop-color="#ff4b5c"/>
+      <stop offset="52%" stop-color="#dc1428"/>
+      <stop offset="100%" stop-color="#7a0814"/>
     </linearGradient>
     <filter id="dotShadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="3" stdDeviation="2.5" flood-color="#022822" flood-opacity="0.72"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="2.5" flood-color="#2a0408" flood-opacity="0.78"/>
     </filter>
   </defs>
 
-  <!-- Frameless Faceted Obsidian Messages Crystal Chat-Bubble Silhouette -->
+  <!-- Frameless Faceted Black & Red Obsidian Crystal Chat-Bubble Silhouette -->
   <polygon points="128,11 227,70 227,174 128,227 80,204 24,236 43,178 29,169 29,70"
-           fill="#0a1219" stroke="url(#rimGlow)" stroke-width="11" stroke-linejoin="round"/>
+           fill="#09090b" stroke="url(#rimGlow)" stroke-width="11" stroke-linejoin="round"/>
 
-  <!-- Volcanic Obsidian Glass Facets -->
+  <!-- Pitch-Black Obsidian Glass Facets -->
   <polygon points="128,24 41,76 128,123" fill="url(#facetTopLeft)"/>
-  <polygon points="128,24 215,76 128,123" fill="#142430"/>
-  <polygon points="41,76 128,123 90,194 41,166" fill="#0a1219"/>
+  <polygon points="128,24 215,76 128,123" fill="#161114"/>
+  <polygon points="41,76 128,123 90,194 41,166" fill="#09090b"/>
   <polygon points="215,76 215,166 128,213 128,123" fill="url(#facetRight)"/>
 
-  <!-- Luminous Bottom-Left Chat Tail Crystal Shard -->
-  <polygon points="56,174 84,193 36,225" fill="#00a884"/>
+  <!-- Crimson Bottom-Left Chat Tail Crystal Shard -->
+  <polygon points="56,174 84,193 36,225" fill="#e5192b"/>
 
-  <!-- Inner Luminous Emerald Obsidian Core Crystal -->
+  <!-- Inner Luminous Crimson Obsidian Core Crystal -->
   <polygon points="128,59 181,100 167,162 128,183 89,162 75,100"
-           fill="url(#coreGrad)" stroke="#7efce0" stroke-width="5" stroke-linejoin="round"/>
+           fill="url(#coreGrad)" stroke="#ff8a95" stroke-width="5" stroke-linejoin="round"/>
   <!-- Inner Core Facet Sheen & Depth -->
-  <polygon points="128,59 181,100 128,123" fill="#5bf5cf" fill-opacity="0.34"/>
-  <polygon points="128,123 167,162 128,183" fill="#03312a" fill-opacity="0.46"/>
-  <polygon points="128,59 89,162 75,100" fill="#072126" fill-opacity="0.20"/>
+  <polygon points="128,59 181,100 128,123" fill="#ff7a86" fill-opacity="0.34"/>
+  <polygon points="128,123 167,162 128,183" fill="#3a040a" fill-opacity="0.50"/>
+  <polygon points="128,59 89,162 75,100" fill="#1f0508" fill-opacity="0.22"/>
 
   <!-- Specular Crystal Ridge Highlights -->
-  <line x1="128" y1="24" x2="128" y2="59" stroke="#7efce0" stroke-width="4" stroke-opacity="0.82"/>
-  <line x1="41" y1="76" x2="75" y2="100" stroke="#5bf5cf" stroke-width="3" stroke-opacity="0.48"/>
-  <line x1="215" y1="76" x2="181" y2="100" stroke="#5bf5cf" stroke-width="3" stroke-opacity="0.48"/>
+  <line x1="128" y1="24" x2="128" y2="59" stroke="#ff8a95" stroke-width="4" stroke-opacity="0.85"/>
+  <line x1="41" y1="76" x2="75" y2="100" stroke="#ff6675" stroke-width="3" stroke-opacity="0.50"/>
+  <line x1="215" y1="76" x2="181" y2="100" stroke="#ff6675" stroke-width="3" stroke-opacity="0.50"/>
 
-  <!-- Three Crisp Luminous Message Dots inside the Obsidian Core -->
+  <!-- Three Crisp Luminous Message Dots inside the Crimson Core -->
   <g filter="url(#dotShadow)">
-    <circle cx="102" cy="121" r="11.5" fill="#eefffa"/>
-    <circle cx="128" cy="121" r="11.5" fill="#eefffa"/>
-    <circle cx="154" cy="121" r="11.5" fill="#eefffa"/>
+    <circle cx="102" cy="121" r="11.5" fill="#fff5f6"/>
+    <circle cx="128" cy="121" r="11.5" fill="#fff5f6"/>
+    <circle cx="154" cy="121" r="11.5" fill="#fff5f6"/>
   </g>
 </svg>

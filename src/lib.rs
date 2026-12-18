@@ -35,4 +35,7 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
             Ok(Box::new(app::ObsidianApp::new(None)))
         }),
     );
+    live::mark_ui_detached();
+    emoji::clear_texture_cache();
+    ANDROID_UI_STARTED.store(false, std::sync::atomic::Ordering::Release);
 }

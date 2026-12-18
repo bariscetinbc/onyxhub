@@ -287,7 +287,6 @@ fn find_chromium_helper() -> Option<PathBuf> {
     [
         PathBuf::from("/usr/libexec/obsidian-chat/obsidian-chromium-view"),
         PathBuf::from("/usr/lib/obsidian-chat/obsidian-chromium-view"),
-        crate::model::app_data_dir().join("obsidian-chromium-view"),
     ]
     .into_iter()
     .find(|cand| cand.is_file())
@@ -798,6 +797,10 @@ pub fn sync_embedded(
                 self.hide_all();
                 return;
             };
+            if egui_rect.width() < 24.0 || egui_rect.height() < 24.0 {
+                self.hide_all();
+                return;
+            }
             let (x, y, w, h) = crate::android_bridge::egui_rect_to_android_window_px(
                 egui_rect,
                 ctx.pixels_per_point(),
@@ -971,8 +974,40 @@ pub fn sync_embedded(
                             settings.set_media_playback_allows_inline(true);
                             settings.set_media_playback_requires_user_gesture(false);
                         }
-                        wk.connect_permission_request(|_, req| {
-                            req.allow();
+                        let trusted_host = url
+                            .strip_prefix("https://")
+                            .or_else(|| url.strip_prefix("http://"))
+                            .and_then(|s| s.split(['/', '?', '#', ':']).next())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        wk.connect_permission_request(move |view, req| {
+                            let cur = view
+                                .uri()
+                                .map(|u| u.to_string().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let cur_host = cur
+                                .strip_prefix("https://")
+                                .and_then(|s| s.split(['/', '?', '#', ':']).next())
+                                .unwrap_or("");
+                            let allowed = !cur_host.is_empty()
+                                && (cur_host == trusted_host
+                                    || cur_host.ends_with(".teams.microsoft.com")
+                                    || cur_host.ends_with(".teams.cloud.microsoft")
+                                    || cur_host == "teams.cloud.microsoft"
+                                    || cur_host == "teams.live.com"
+                                    || cur_host.ends_with(".discord.com")
+                                    || cur_host == "discord.com"
+                                    || cur_host.ends_with(".slack.com")
+                                    || cur_host.ends_with(".telegram.org")
+                                    || cur_host.ends_with(".messenger.com")
+                                    || cur_host.ends_with(".instagram.com")
+                                    || cur_host == "chat.google.com"
+                                    || cur_host.ends_with(".element.io"));
+                            if allowed {
+                                req.allow();
+                            } else {
+                                req.deny();
+                            }
                             true
                         });
                         let _ = webview.load_url(&url);
@@ -1099,6 +1134,10 @@ pub fn sync_embedded(
 
     pub fn logout_and_wipe(&mut self, account_id: u64) {
         self.stop(account_id);
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_webview_clear_data();
+        #[cfg(not(target_os = "android"))]
+        std::thread::sleep(Duration::from_millis(450));
         for folder in ["webview_profiles", "chrome_profiles", "teams_profiles"] {
             let dir = crate::model::app_data_dir()
                 .join(folder)
@@ -1114,7 +1153,12 @@ pub fn sync_embedded(
 
     /// Opens an explicit external web link (such as the GitHub release page) in the OS browser.
     pub fn open_in_system_browser(&self, raw_url: &str) -> Result<(), String> {
-        let url = normalize_teams_url(raw_url);
+        let trimmed = raw_url.trim();
+        let url = if trimmed.starts_with("mailto:") {
+            trimmed.to_owned()
+        } else {
+            normalize_teams_url(trimmed)
+        };
         let safe_scheme =
             url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:");
         let has_unsafe_chars = url.chars().any(|c| {

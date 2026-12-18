@@ -1982,92 +1982,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .map(|c| c.draft.clone())
                 .unwrap_or_default();
 
-            // Group @Mentions Autocomplete Picker (triggers whenever typing `@` or `@name` in a group)
-            if chat_meta.is_group {
-                let mention_token: Option<(usize, String)> = draft_now.rfind('@').and_then(|pos| {
-                    let prev_ok = pos == 0
-                        || draft_now[..pos]
-                            .chars()
-                            .last()
-                            .is_some_and(|ch| ch.is_whitespace());
-                    let after = &draft_now[pos + 1..];
-                    if prev_ok && !after.contains(char::is_whitespace) && after.len() <= 24 {
-                        Some((pos, after.to_lowercase()))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((at_pos, filter)) = mention_token {
-                    let members: Vec<String> = app
-                        .active_account()
-                        .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
-                        .map(|c| {
-                            app.resolve_group_participants(c)
-                                .into_iter()
-                                .map(|(name, _, _)| name)
-                                .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
-                                .take(8)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !members.is_empty() {
-                        let mut picked_member: Option<String> = None;
-                        Frame::new()
-                            .fill(palette.overlay)
-                            .stroke(Stroke::new(1.0, palette.accent))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                                    ui.label(
-                                        RichText::new("Mention:")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.accent),
-                                    );
-                                    for name in &members {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!("@{name}"))
-                                                        .size(11.5)
-                                                        .color(palette.text),
-                                                )
-                                                .fill(palette.surface)
-                                                .stroke(Stroke::new(1.0, palette.outline))
-                                                .corner_radius(CornerRadius::same(7)),
-                                            )
-                                            .clicked()
-                                        {
-                                            picked_member = Some(name.clone());
-                                        }
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
-                        if let Some(mname) = picked_member {
-                            let synced = app
-                                .active_account_mut()
-                                .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
-                                .and_then(|c| {
-                                    if at_pos <= c.draft.len() && c.draft.is_char_boundary(at_pos) {
-                                        c.draft.truncate(at_pos);
-                                        c.draft.push('@');
-                                        c.draft.push_str(&mname);
-                                        c.draft.push(' ');
-                                        Some((c.draft.clone(), c.draft.encode_utf16().count()))
-                                    } else {
-                                        None
-                                    }
-                                });
-                            if let Some((txt, cur)) = synced {
-                                crate::android_bridge::sync_ime_text(&txt, cur);
-                            }
-                        }
-                    }
-                }
-            }
             let slash_query: Option<String> = draft_now
                 .strip_prefix('/')
                 .filter(|s| !s.contains(' ') && !s.contains('\n'))
@@ -2753,31 +2667,21 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     ui.painter().circle_filled(
                         s_rect.center(),
                         send_btn_sz * 0.5,
-                        if active_send {
-                            palette.accent
-                        } else {
-                            palette.surface
-                        },
+                        palette.accent,
                     );
-                    if !active_send {
-                        ui.painter().circle_stroke(
-                            s_rect.center(),
-                            send_btn_sz * 0.5,
-                            Stroke::new(1.0, palette.outline_strong),
-                        );
-                    }
                     paint_icon(
                         ui.painter(),
                         s_rect.shrink(12.0),
-                        Icon::Send,
-                        if active_send {
-                            palette.on_accent
-                        } else {
-                            palette.dim
-                        },
+                        if active_send { Icon::Send } else { Icon::Mic },
+                        palette.on_accent,
                     );
-                    if s_resp.clicked() && active_send {
-                        send_now = true;
+                    if s_resp.clicked() {
+                        crate::android_bridge::android_haptic(0);
+                        if active_send {
+                            send_now = true;
+                        } else {
+                            start_voice_rec = true;
+                        }
                     }
                 });
             } else {
@@ -3578,6 +3482,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         .media_path
                                         .as_deref()
                                         .is_some_and(|p| p.contains("_thumb_"));
+                                    let path_missing_on_disk = path_decode_failed
+                                        && msg
+                                            .media_path
+                                            .as_deref()
+                                            .is_some_and(|p| !std::path::Path::new(p).is_file());
                                     if msg.voice_note.is_none() && msg.attachment.is_none() {
                                         if let (Some(wid), Some(spec)) =
                                             (msg.wa_id.as_deref(), msg.media_spec.as_ref())
@@ -3589,7 +3498,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         | crate::model::MediaKind::Sticker
                                                 )
                                                 && (msg.media_path.is_none()
-                                                    || path_decode_failed
+                                                    || path_missing_on_disk
                                                     || path_is_thumb)
                                             {
                                                 missing_remote_media.push((
@@ -3865,6 +3774,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             if let Some(url) = action_open_url {
                 if let Some(phone) = url.strip_prefix("phone:") {
+                    app.phone_dialog_tab = 1;
                     app.phone_dialog.country_code = String::new();
                     app.phone_dialog.phone_number = phone.to_owned();
                     app.phone_dialog.initial_message.clear();
@@ -3883,6 +3793,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
             if let Some(phone) = action_message_phone {
+                app.phone_dialog_tab = 1;
                 app.phone_dialog.country_code = String::new();
                 app.phone_dialog.phone_number = phone;
                 app.phone_dialog.initial_message.clear();
@@ -3977,22 +3888,35 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                             let (_, safe_bottom) =
                                 crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
-                            let sheet_w = (screen.width() - 16.0).min(460.0).max(200.0);
+                            let sheet_w = screen.width().min(520.0).max(200.0);
+                            let sheet_max_h = (screen.height() - safe_bottom - 64.0).max(200.0);
                             let mut close_sheet = false;
                             egui::Area::new(egui::Id::unique("mobile-msg-sheet-card"))
                                 .order(egui::Order::Foreground)
-                                .anchor(
-                                    egui::Align2::CENTER_BOTTOM,
-                                    vec2(0.0, -(safe_bottom + 8.0)),
-                                )
+                                .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
                                 .show(ui.ctx(), |ui| {
                                     Frame::new()
                                         .fill(palette.overlay)
                                         .stroke(Stroke::new(1.0, palette.outline_strong))
-                                        .corner_radius(CornerRadius::same(22))
-                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .corner_radius(CornerRadius {
+                                            nw: 24,
+                                            ne: 24,
+                                            sw: 0,
+                                            se: 0,
+                                        })
+                                        .inner_margin(Margin {
+                                            left: 14,
+                                            right: 14,
+                                            top: 12,
+                                            bottom: (safe_bottom.round() as i8).saturating_add(14),
+                                        })
                                         .show(ui, |ui| {
                                             ui.set_width((sheet_w - 30.0).max(160.0));
+                                            ScrollArea::vertical()
+                                                .id_salt("mobile-msg-sheet-scroll")
+                                                .max_height(sheet_max_h)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
                                             ui.vertical_centered(|ui| {
                                                 let (hr, _) = ui.allocate_exact_size(
                                                     vec2(38.0, 6.0),
@@ -4165,8 +4089,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 });
 
                                             ui.add_space(6.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                                                 ui.label(
                                                     RichText::new("Remind:")
                                                         .size(12.5)
@@ -4186,7 +4110,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                                     .size(12.5)
                                                                     .color(palette.accent),
                                                             )
-                                                            .min_size(vec2(54.0, 34.0))
+                                                            .min_size(vec2(54.0, 36.0))
                                                             .fill(palette.surface)
                                                             .corner_radius(CornerRadius::same(10)),
                                                         )
@@ -4196,6 +4120,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         close_sheet = true;
                                                     }
                                                 }
+                                            });
                                             });
                                         });
                                 });
@@ -5962,17 +5887,71 @@ fn render_message_row(
         }
 
         if is_mobile {
+            // Native Android convention: long-press (or mouse right-click) opens the message
+            // reactions & actions sheet; single-tapping a bubble never hijacks scrolling.
+            let lp_id = egui::Id::unique("mobile-msg-longpress");
+            let mut long_pressed = false;
+            if !multi_select && !link_or_contact_clicked && !double_replied && !swipe_replied {
+                let (now_sec, p_down, p_origin, p_pos) = ui.input(|i| {
+                    (
+                        i.time,
+                        i.pointer.primary_down(),
+                        i.pointer.press_origin(),
+                        i.pointer.interact_pos(),
+                    )
+                });
+                if p_down {
+                    if let (Some(orig), Some(cur)) = (p_origin, p_pos) {
+                        if bubble_rect.contains(orig) && (cur - orig).length() < 14.0 {
+                            let started: Option<(u64, f64)> =
+                                ui.ctx().data(|d| d.get_temp(lp_id)).flatten();
+                            match started {
+                                Some((mid, t0)) if mid == msg.id => {
+                                    if now_sec - t0 >= 0.38 {
+                                        long_pressed = true;
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp::<Option<(u64, f64)>>(lp_id, None);
+                                        });
+                                    } else {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(60),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(lp_id, Some((msg.id, now_sec)));
+                                    });
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(60),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let started: Option<(u64, f64)> =
+                        ui.ctx().data(|d| d.get_temp(lp_id)).flatten();
+                    if started.is_some_and(|(mid, _)| mid == msg.id) {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp::<Option<(u64, f64)>>(lp_id, None);
+                        });
+                    }
+                }
+            }
             if !multi_select
                 && !link_or_contact_clicked
                 && !double_replied
                 && !swipe_replied
-                && (text_bubble_interact
-                    .as_ref()
-                    .is_some_and(|r| r.clicked() || r.secondary_clicked())
+                && (long_pressed
+                    || text_bubble_interact
+                        .as_ref()
+                        .is_some_and(|r| r.secondary_clicked())
                     || media_click_resp
                         .as_ref()
                         .is_some_and(|r| r.secondary_clicked()))
             {
+                crate::android_bridge::android_haptic(1);
                 *action_open_mobile_sheet = Some(msg.id);
             }
         } else {
@@ -7006,9 +6985,9 @@ fn show_contact_info_panel(
                                 crate::model::MediaKind::Image | crate::model::MediaKind::Sticker
                             )
                             && (m.media_path.is_none()
-                                || m.media_path
-                                    .as_deref()
-                                    .is_some_and(|p| matches!(app.media_textures.get(p), Some(None))))
+                                || m.media_path.as_deref().is_some_and(|p| {
+                                    p.contains("_thumb_") || !std::path::Path::new(p).is_file()
+                                }))
                         {
                             app.maybe_auto_download_media(
                                 active_account_id,

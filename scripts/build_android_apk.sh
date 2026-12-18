@@ -77,13 +77,17 @@ PY
     echo "ERROR: Missing $APP_DIR/release.keystore" >&2
     exit 1
 }
+[ -n "${ANDROID_KEYSTORE_PASS:-}" ] && [ -n "${ANDROID_KEY_PASS:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] || {
+    echo "ERROR: Set ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASS, and ANDROID_KEY_PASS in the environment." >&2
+    exit 1
+}
 "$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 mkdir -p "$APP_DIR/dist"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$APP_DIR/release.keystore" \
-    --ks-key-alias "${ANDROID_KEY_ALIAS:-obsidianchat}" \
-    --ks-pass "pass:${ANDROID_KEYSTORE_PASS:-obsidianchat-release}" \
-    --key-pass "pass:${ANDROID_KEY_PASS:-obsidianchat-release}" \
+    --ks-key-alias "$ANDROID_KEY_ALIAS" \
+    --ks-pass "env:ANDROID_KEYSTORE_PASS" \
+    --key-pass "env:ANDROID_KEY_PASS" \
     --v2-signing-enabled true \
     --v3-signing-enabled true \
     --out "$APP_DIR/dist/onyxhub-android-arm64.apk" \

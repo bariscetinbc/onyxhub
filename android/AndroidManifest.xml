@@ -33,12 +33,14 @@
     <application
         android:label="OnyxHub"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.ObsidianChat"
         android:hardwareAccelerated="true"
         android:hasCode="true"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="false"
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
+        android:allowBackup="false"
         android:debuggable="false">
 
         <meta-data
@@ -51,7 +53,7 @@
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density|colorMode">
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|fontWeightAdjustment|layoutDirection|density|colorMode">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="obsidian_chat" />
@@ -104,6 +106,11 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name="org.obsidianchat.app.OnyxRestartReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <receiver
             android:name="org.obsidianchat.app.OnyxNotificationActionReceiver"

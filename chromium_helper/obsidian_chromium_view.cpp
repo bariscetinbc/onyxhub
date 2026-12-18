@@ -231,25 +231,55 @@ int main(int argc, char** argv) {
     auto* settings = page->settings();
     settings->setAttribute(QWebEngineSettings::PlaybackRequiresUserGesture, false);
     settings->setAttribute(QWebEngineSettings::ScreenCaptureEnabled, true);
-    settings->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, true);
-    settings->setAttribute(QWebEngineSettings::JavascriptCanPaste, true);
+    settings->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, false);
+    settings->setAttribute(QWebEngineSettings::JavascriptCanPaste, false);
     settings->setAttribute(QWebEngineSettings::WebGLEnabled, true);
     settings->setAttribute(QWebEngineSettings::Accelerated2dCanvasEnabled, true);
     settings->setAttribute(QWebEngineSettings::LocalStorageEnabled, true);
     settings->setAttribute(QWebEngineSettings::FullScreenSupportEnabled, true);
-    settings->setAttribute(QWebEngineSettings::WebRTCPublicInterfacesOnly, false);
+    settings->setAttribute(QWebEngineSettings::WebRTCPublicInterfacesOnly, true);
+
+    auto isTrustedPermissionOrigin = [](const QUrl& origin) -> bool {
+        if (origin.scheme().compare("https", Qt::CaseInsensitive) != 0) {
+            return false;
+        }
+        const QString h = origin.host().toLower();
+        return h == "teams.cloud.microsoft"
+            || h == "teams.live.com"
+            || h == "teams.microsoft.com"
+            || h.endsWith(".teams.cloud.microsoft")
+            || h.endsWith(".teams.microsoft.com")
+            || h == "discord.com"
+            || h.endsWith(".discord.com")
+            || h.endsWith(".slack.com")
+            || h.endsWith(".telegram.org")
+            || h.endsWith(".messenger.com")
+            || h.endsWith(".instagram.com")
+            || h == "chat.google.com"
+            || h.endsWith(".element.io");
+    };
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-    QObject::connect(page, &QWebEnginePage::permissionRequested, [](QWebEnginePermission perm) {
-        perm.grant();
+    QObject::connect(page, &QWebEnginePage::permissionRequested, [isTrustedPermissionOrigin](QWebEnginePermission perm) {
+        if (isTrustedPermissionOrigin(perm.origin())) {
+            perm.grant();
+        } else {
+            perm.deny();
+        }
     });
 #else
     QObject::connect(
         page,
         &QWebEnginePage::featurePermissionRequested,
         page,
-        [page](const QUrl& origin, QWebEnginePage::Feature feature) {
-            page->setFeaturePermission(origin, feature, QWebEnginePage::PermissionGrantedByUser);
+        [page, isTrustedPermissionOrigin](const QUrl& origin, QWebEnginePage::Feature feature) {
+            page->setFeaturePermission(
+                origin,
+                feature,
+                isTrustedPermissionOrigin(origin)
+                    ? QWebEnginePage::PermissionGrantedByUser
+                    : QWebEnginePage::PermissionDeniedByUser
+            );
         }
     );
 #endif

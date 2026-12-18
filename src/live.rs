@@ -160,6 +160,26 @@ struct JournalRecord {
 
 static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+static JOURNAL_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static MEDIA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn ensure_journal_seq_initialized_locked(path: &std::path::Path) {
+    if JOURNAL_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut max_seq = JOURNAL_SEQ.load(Ordering::SeqCst);
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        for line in raw.lines() {
+            if let Ok(rec) = serde_json::from_str::<JournalRecord>(line.trim()) {
+                if rec.seq > max_seq {
+                    max_seq = rec.seq;
+                }
+            }
+        }
+    }
+    JOURNAL_SEQ.store(max_seq, Ordering::SeqCst);
+    JOURNAL_INITIALIZED.store(true, Ordering::Release);
+}
 
 fn live_journal_path() -> PathBuf {
     crate::model::app_data_dir().join("live_journal.jsonl")
@@ -171,20 +191,24 @@ pub fn live_journal_seq() -> u64 {
 
 fn append_live_journal(event: JournalEvent) {
     let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = live_journal_path();
+    ensure_journal_seq_initialized_locked(&path);
     let seq = JOURNAL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let rec = JournalRecord { seq, event };
     let Ok(line) = serde_json::to_string(&rec) else {
         return;
     };
-    let path = live_journal_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::model::ensure_private_dir(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
         let _ = writeln!(f, "{line}");
         let _ = f.flush();
     }
@@ -194,6 +218,7 @@ pub fn load_live_journal() -> Vec<JournalEvent> {
     let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = live_journal_path();
     let Ok(raw) = std::fs::read_to_string(&path) else {
+        JOURNAL_INITIALIZED.store(true, Ordering::Release);
         return Vec::new();
     };
     let mut max_seq = JOURNAL_SEQ.load(Ordering::SeqCst);
@@ -211,6 +236,7 @@ pub fn load_live_journal() -> Vec<JournalEvent> {
         }
     }
     JOURNAL_SEQ.store(max_seq, Ordering::SeqCst);
+    JOURNAL_INITIALIZED.store(true, Ordering::Release);
     out
 }
 
@@ -237,7 +263,7 @@ pub fn prune_live_journal_up_to(saved_seq: u64) {
     } else {
         let tmp = path.with_extension("jsonl.tmp");
         let body = format!("{}\n", kept.join("\n"));
-        if std::fs::write(&tmp, body).is_ok() {
+        if crate::model::write_private_file(&tmp, body.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
@@ -668,6 +694,7 @@ impl UiWaker {
 
 static UI_ATTACHED: AtomicBool = AtomicBool::new(false);
 static UI_LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static BG_APP_LOCKED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_LIVE: OnceLock<LiveManager> = OnceLock::new();
 static BG_NOTIFY_CONFIG: OnceLock<Mutex<BgNotifyConfig>> = OnceLock::new();
 static BG_NOTIFIED_WA_IDS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
@@ -677,6 +704,7 @@ pub(crate) struct BgNotifyConfig {
     pub enabled: bool,
     pub show_name: bool,
     pub show_preview: bool,
+    pub hide_when_locked: bool,
     pub global_mute: bool,
     pub mute_groups_only: bool,
     pub quiet_hours_enabled: bool,
@@ -838,6 +866,18 @@ pub fn mark_ui_attached() {
     UI_LAST_TICK_MS.store(epoch_millis_now(), Ordering::Release);
 }
 
+pub fn mark_ui_detached() {
+    UI_ATTACHED.store(false, Ordering::Release);
+}
+
+pub fn set_bg_app_locked(locked: bool) {
+    BG_APP_LOCKED.store(locked, Ordering::Release);
+}
+
+pub fn is_bg_app_locked() -> bool {
+    BG_APP_LOCKED.load(Ordering::Acquire)
+}
+
 pub fn mark_ui_active() {
     UI_LAST_TICK_MS.store(epoch_millis_now(), Ordering::Release);
 }
@@ -956,6 +996,7 @@ pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
             enabled: settings.notifications_enabled,
             show_name: settings.notify_show_name,
             show_preview: settings.notify_show_preview,
+            hide_when_locked: settings.notify_hide_when_locked || settings.app_lock_enabled,
             global_mute: settings.global_mute,
             mute_groups_only: settings.mute_groups_only,
             quiet_hours_enabled: settings.quiet_hours_enabled,
@@ -1722,36 +1763,52 @@ impl LiveManager {
                                             &ext,
                                             false,
                                         );
-                                        let filename = spec
-                                            .filename
-                                            .clone()
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| format!("media_{wa_id}.{ext}"));
+                                        let filename = sanitize_download_filename(
+                                            spec.filename
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or(&format!("media_{wa_id}.{ext}")),
+                                            &ext,
+                                        );
                                         if !wa_id.is_empty() && cache_path.is_file() {
-                                            if let Ok(existing) = std::fs::read(&cache_path) {
-                                                if is_valid_cached_media_bytes(spec.kind, &existing) {
-                                                    let saved_dl = write_optional_download_copy(
-                                                        save_to_downloads.as_deref(),
-                                                        &filename,
-                                                        &existing,
-                                                    );
-                                                    emit(
-                                                        &tx,
-                                                        &wk,
-                                                        LiveEvent::MediaDownloaded {
-                                                            account_id,
-                                                            chat_jid,
-                                                            wa_id,
-                                                            local_path: cache_path,
-                                                            saved_download_path: saved_dl,
-                                                            filename,
-                                                            size_bytes: existing.len() as u64,
-                                                            auto_play_voice,
-                                                            refreshed_direct_path: None,
-                                                        },
-                                                    );
-                                                    return;
-                                                }
+                                            let cached_ok = if save_to_downloads.is_some() {
+                                                std::fs::read(&cache_path).ok().and_then(|existing| {
+                                                    is_valid_cached_media_bytes(spec.kind, &existing)
+                                                        .then(|| {
+                                                            let sz = existing.len() as u64;
+                                                            let saved_dl =
+                                                                write_optional_download_copy(
+                                                                    save_to_downloads.as_deref(),
+                                                                    &filename,
+                                                                    &existing,
+                                                                );
+                                                            (sz, saved_dl)
+                                                        })
+                                                })
+                                            } else {
+                                                cached_media_file_size_if_valid(
+                                                    spec.kind,
+                                                    &cache_path,
+                                                )
+                                                .map(|sz| (sz, None))
+                                            };
+                                            if let Some((size_bytes, saved_dl)) = cached_ok {
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::MediaDownloaded {
+                                                        account_id,
+                                                        chat_jid,
+                                                        wa_id,
+                                                        local_path: cache_path,
+                                                        saved_download_path: saved_dl,
+                                                        filename,
+                                                        size_bytes,
+                                                        auto_play_voice,
+                                                        refreshed_direct_path: None,
+                                                    },
+                                                );
+                                                return;
                                             }
                                         }
                                         let mtype = match spec.kind {
@@ -1824,10 +1881,30 @@ impl LiveManager {
                                         match download_result {
                                             Ok((bytes, refreshed_direct_path)) => {
                                                 if let Some(parent) = cache_path.parent() {
-                                                    let _ = std::fs::create_dir_all(parent);
+                                                    let _ = crate::model::ensure_private_dir(parent);
                                                 }
-                                                if let Err(err) = std::fs::write(&cache_path, &bytes)
-                                                {
+                                                let tmp_seq =
+                                                    MEDIA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                                                let tmp_path = cache_path.with_extension(format!(
+                                                    "{ext}.tmp.{}.{tmp_seq}",
+                                                    std::process::id()
+                                                ));
+                                                let write_res =
+                                                    crate::model::write_private_file(&tmp_path, &bytes)
+                                                        .and_then(|()| {
+                                                            std::fs::rename(&tmp_path, &cache_path)
+                                                                .or_else(|_| {
+                                                                    let _ = std::fs::remove_file(
+                                                                        &tmp_path,
+                                                                    );
+                                                                    crate::model::write_private_file(
+                                                                        &cache_path,
+                                                                        &bytes,
+                                                                    )
+                                                                })
+                                                        });
+                                                if let Err(err) = write_res {
+                                                    let _ = std::fs::remove_file(&tmp_path);
                                                     emit(
                                                         &tx,
                                                         &wk,
@@ -1915,26 +1992,57 @@ impl LiveManager {
                                     tokio::spawn(async move {
                                         // 1. Replay ALL phonebook contacts from WhatsApp app-state so
                                         // saved names (full_name / first_name) arrive via ContactUpdate.
-                                        let res1 = client
-                                            .resync_app_state(
+                                        let sync_timeout = std::time::Duration::from_secs(45);
+                                        let res1 = tokio::time::timeout(
+                                            sync_timeout,
+                                            client.resync_app_state(
                                                 [WAPatchName::CriticalUnblockLow],
                                                 AppStateResyncMode::Snapshot,
-                                            )
-                                            .await;
-                                        let mut synced = res1
-                                            .as_ref()
-                                            .is_ok_and(|rep| rep.synced.contains(&WAPatchName::CriticalUnblockLow));
-                                        if !synced {
-                                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                                            let res2 = client
-                                                .resync_app_state(
+                                            ),
+                                        )
+                                        .await;
+                                        let mut synced = matches!(
+                                            &res1,
+                                            Ok(Ok(rep)) if rep.synced.contains(&WAPatchName::CriticalUnblockLow)
+                                        );
+                                        if res1.is_err() {
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!(
+                                                        "Contact app-state sync timed out on account #{account_id}."
+                                                    ),
+                                                },
+                                            );
+                                        } else if !synced {
+                                            tokio::time::sleep(std::time::Duration::from_secs(3))
+                                                .await;
+                                            let res2 = tokio::time::timeout(
+                                                sync_timeout,
+                                                client.resync_app_state(
                                                     [WAPatchName::CriticalUnblockLow],
                                                     AppStateResyncMode::Snapshot,
-                                                )
-                                                .await;
-                                            synced = res2.as_ref().is_ok_and(|rep| {
-                                                rep.synced.contains(&WAPatchName::CriticalUnblockLow)
-                                            });
+                                                ),
+                                            )
+                                            .await;
+                                            synced = matches!(
+                                                &res2,
+                                                Ok(Ok(rep)) if rep.synced.contains(&WAPatchName::CriticalUnblockLow)
+                                            );
+                                            if !synced {
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "WARN",
+                                                        message: format!(
+                                                            "Contact app-state resync did not complete on account #{account_id}."
+                                                        ),
+                                                    },
+                                                );
+                                            }
                                         }
 
                                         // 2. Fetch all participating groups to populate group titles
@@ -3659,16 +3767,27 @@ impl LiveManager {
     }
 }
 
-fn finalize_history_sync_messages(msgs: &mut [LiveMessageData]) {
+fn finalize_history_sync_messages(msgs: &mut Vec<LiveMessageData>) {
     msgs.sort_by_key(|m| m.timestamp_secs);
+    if cfg!(target_os = "android") && msgs.len() > 500 {
+        let drop_n = msgs.len() - 500;
+        msgs.drain(0..drop_n);
+    }
 }
 
 fn full_history_sync_config() -> wa::device_props::HistorySyncConfig {
     let mut cfg = whatsapp_rust::wacore::store::device::default_history_sync_config();
-    cfg.full_sync_days_limit = Some(3650);
-    cfg.full_sync_size_mb_limit = Some(1024);
-    cfg.storage_quota_mb = Some(1024);
-    cfg.recent_sync_days_limit = Some(365);
+    if cfg!(target_os = "android") {
+        cfg.full_sync_days_limit = Some(365);
+        cfg.full_sync_size_mb_limit = Some(128);
+        cfg.storage_quota_mb = Some(128);
+        cfg.recent_sync_days_limit = Some(90);
+    } else {
+        cfg.full_sync_days_limit = Some(3650);
+        cfg.full_sync_size_mb_limit = Some(512);
+        cfg.storage_quota_mb = Some(512);
+        cfg.recent_sync_days_limit = Some(365);
+    }
     cfg.on_demand_ready = Some(true);
     cfg.complete_on_demand_ready = Some(true);
     cfg.support_group_history = Some(true);
@@ -3696,11 +3815,25 @@ async fn start_or_relink_session(
         },
     );
     if let Some(parent) = db_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::model::ensure_private_dir(parent);
     }
     let db_str = db_path.to_string_lossy().to_string();
     match SqliteStore::open(&db_str).await {
         Ok(store) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for suffix in ["", "-wal", "-shm"] {
+                    let p = if suffix.is_empty() {
+                        db_path.clone()
+                    } else {
+                        PathBuf::from(format!("{db_str}{suffix}"))
+                    };
+                    if p.exists() {
+                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
             let connected_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let pairing_phone = Arc::new(Mutex::new(None::<String>));
             let pair_code_needs_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4135,6 +4268,9 @@ impl EventHandler for BridgeEventHandler {
                     *g = None;
                 }
                 purge_account_local_files(self.account_id);
+                let _ = self.cmd_tx.send(LiveCommand::Disconnect {
+                    account_id: self.account_id,
+                });
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -4953,19 +5089,20 @@ impl EventHandler for BridgeEventHandler {
                             } else {
                                 "New message".to_owned()
                             };
-                            let body = if cfg.show_preview {
+                            let hide_locked = cfg.hide_when_locked && is_bg_app_locked();
+                            let body = if cfg.show_preview && !hide_locked {
                                 preview
                             } else {
                                 "New message".to_owned()
                             };
-                            if is_group && resolved_chat_opt.is_none() {
+                            if is_group && resolved_chat_opt.is_none() && !hide_locked {
                                 let _ = self.cmd_tx.send(LiveCommand::PostBgGroupNotification {
                                     account_id: self.account_id,
                                     chat_jid: chat_jid.clone(),
                                     chat_id: resolved_chat_id,
                                     sender_name: resolved_sender,
                                     acc_label,
-                                    show_name: cfg.show_name,
+                                    show_name: cfg.show_name && !hide_locked,
                                     body,
                                 });
                             } else {
@@ -4977,7 +5114,7 @@ impl EventHandler for BridgeEventHandler {
                                 } else {
                                     resolved_chat_opt.unwrap_or_else(|| chat_name.clone())
                                 };
-                                let title = if cfg.show_name {
+                                let title = if cfg.show_name && !hide_locked {
                                     format!("{sender_display} · {acc_label}")
                                 } else {
                                     format!("OnyxHub · {acc_label}")
@@ -5825,10 +5962,30 @@ fn is_valid_cached_media_bytes(kind: MediaKind, bytes: &[u8]) -> bool {
         return false;
     }
     if matches!(kind, MediaKind::Image | MediaKind::Sticker) {
-        image::guess_format(bytes).is_ok()
+        matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        )
     } else {
         true
     }
+}
+
+fn cached_media_file_size_if_valid(kind: MediaKind, path: &std::path::Path) -> Option<u64> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if matches!(kind, MediaKind::Image | MediaKind::Sticker) {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut head = [0u8; 64];
+        let n = f.read(&mut head).ok()?;
+        if !is_valid_cached_media_bytes(kind, &head[..n]) {
+            return None;
+        }
+    }
+    Some(len)
 }
 
 fn existing_full_media_cache_path(
@@ -5846,14 +6003,7 @@ fn existing_full_media_cache_path(
     if !path.is_file() {
         return None;
     }
-    let valid = if matches!(kind, MediaKind::Image | MediaKind::Sticker) {
-        std::fs::read(&path)
-            .ok()
-            .is_some_and(|b| is_valid_cached_media_bytes(kind, &b))
-    } else {
-        std::fs::metadata(&path).ok().is_some_and(|m| m.len() > 0)
-    };
-    valid.then(|| path.to_string_lossy().into_owned())
+    cached_media_file_size_if_valid(kind, &path).map(|_| path.to_string_lossy().into_owned())
 }
 
 fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> {
@@ -5882,14 +6032,46 @@ fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> 
     Some(path.to_string_lossy().into_owned())
 }
 
+/// Strips any directory components, traversal (`..`), control characters, and leading dots
+/// from an untrusted remote filename so it can never escape the target download folder.
+pub(crate) fn sanitize_download_filename(raw: &str, fallback_ext: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.').trim();
+    let cleaned = cleaned.replace("..", "_");
+    let capped: String = cleaned.chars().take(120).collect();
+    if capped.is_empty() || capped == "." || capped == ".." {
+        let safe_ext: String = fallback_ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        if safe_ext.is_empty() {
+            "media_download.bin".to_owned()
+        } else {
+            format!("media_download.{safe_ext}")
+        }
+    } else {
+        capped
+    }
+}
+
 fn write_optional_download_copy(
     dl_dir: Option<&std::path::Path>,
     filename: &str,
     bytes: &[u8],
 ) -> Option<PathBuf> {
     let dir = dl_dir?;
+    let safe_name = sanitize_download_filename(filename, "bin");
     let _ = std::fs::create_dir_all(dir);
-    let dest = dir.join(filename);
+    let dest = dir.join(&safe_name);
     std::fs::write(&dest, bytes).ok().map(|_| dest)
 }
 
@@ -6095,13 +6277,13 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
     }
 
     if let Some(doc) = base.document_message.as_option() {
-        let fname = doc
+        let raw_fname = doc
             .file_name
             .as_deref()
             .or(doc.title.as_deref())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Document")
-            .to_owned();
+            .unwrap_or("Document");
+        let fname = sanitize_download_filename(raw_fname, "bin");
         let size_bytes = doc.file_length.unwrap_or(0);
         let ext_label = std::path::Path::new(&fname)
             .extension()
@@ -6352,6 +6534,7 @@ mod bg_sync_tests {
             enabled: true,
             show_name: true,
             show_preview: true,
+            hide_when_locked: false,
             global_mute: false,
             mute_groups_only: true,
             quiet_hours_enabled: true,
@@ -6842,5 +7025,34 @@ mod bg_sync_tests {
         assert_eq!(msgs.len(), 150);
         assert_eq!(msgs.first().map(|m| m.wa_id.as_str()), Some("WID_0"));
         assert_eq!(msgs.last().map(|m| m.wa_id.as_str()), Some("WID_149"));
+    }
+
+    #[test]
+    fn cached_media_validator_rejects_unsupported_image_formats_to_avoid_decode_loops() {
+        let jpg = sample_encoded_image(image::ImageFormat::Jpeg);
+        let png = sample_encoded_image(image::ImageFormat::Png);
+        assert!(is_valid_cached_media_bytes(MediaKind::Image, &jpg));
+        assert!(is_valid_cached_media_bytes(MediaKind::Image, &png));
+        assert!(!is_valid_cached_media_bytes(MediaKind::Image, b"GIF89a\x01\x00\x01\x00"));
+        assert!(!is_valid_cached_media_bytes(MediaKind::Image, b""));
+        assert!(!is_valid_cached_media_bytes(MediaKind::Image, b"not-an-image"));
+        assert!(is_valid_cached_media_bytes(MediaKind::Video, b"ftypmp42"));
+        assert!(!is_valid_cached_media_bytes(MediaKind::Video, b""));
+    }
+
+    #[test]
+    fn sanitize_download_filename_blocks_path_traversal_and_absolute_paths() {
+        assert_eq!(sanitize_download_filename("report.pdf", "pdf"), "report.pdf");
+        assert_eq!(
+            sanitize_download_filename("../../.config/autostart/evil.desktop", "bin"),
+            "evil.desktop"
+        );
+        assert_eq!(sanitize_download_filename("/etc/passwd", "bin"), "passwd");
+        assert_eq!(
+            sanitize_download_filename("..\\..\\Windows\\win.ini", "bin"),
+            "win.ini"
+        );
+        assert_eq!(sanitize_download_filename("....", "pdf"), "media_download.pdf");
+        assert_eq!(sanitize_download_filename("", "mp4"), "media_download.mp4");
     }
 }

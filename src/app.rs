@@ -31,7 +31,7 @@ use crate::model::{
 use crate::teams::{TeamsManager, TeamsStatus, normalize_teams_url};
 use crate::theme::Palette;
 
-pub type GifSendPayload = (String, Vec<u8>, bool, Option<Vec<u8>>);
+pub type GifSendPayload = (u64, u64, Option<QuotedReply>, String, Vec<u8>, bool, Option<Vec<u8>>);
 pub type MsgAsyncTextRx = (
     u64,
     u64,
@@ -434,7 +434,10 @@ pub struct ObsidianApp {
     pub locked: bool,
     pub lock_pin_input: String,
     pub lock_error: Option<String>,
+    pub lock_failed_attempts: u8,
+    pub lock_cooldown_until: Option<Instant>,
     pub last_activity_at: Instant,
+    journal_drained_seq: u64,
 
     // View & menu animation timestamps (seconds from egui input time)
     pub view_anim_start: f64,
@@ -456,7 +459,7 @@ pub struct ObsidianApp {
     img_res_rx: Option<std::sync::mpsc::Receiver<DecodedImageResult>>,
     pub img_inflight: HashSet<(bool, String)>,
     pub media_auto_inflight: HashSet<(u64, String)>,
-    pub media_auto_failed_at: HashMap<(u64, String), Instant>,
+    pub media_auto_failed_at: HashMap<(u64, String), (Instant, u8)>,
 
     // Cached theme/zoom so we don't rebuild egui visuals on every frame
     pub last_applied_palette_key: Option<(
@@ -503,11 +506,31 @@ impl ObsidianApp {
             default_state_path()
         };
 
-        let mut persisted = state_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-            .unwrap_or_else(initial_state);
+        let mut persisted = if let Some(p) = state_path.as_ref() {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        let bak = p.with_extension(format!(
+                            "json.corrupt.{}",
+                            chrono::Utc::now().timestamp()
+                        ));
+                        let _ = std::fs::copy(p, &bak);
+                        initial_state()
+                    }
+                },
+                Err(_) => initial_state(),
+            }
+        } else {
+            initial_state()
+        };
+        if persisted.settings.app_lock_enabled
+            && !persisted.settings.app_lock_pin.trim().is_empty()
+            && !persisted.settings.app_lock_pin.starts_with("pbkdf2$")
+        {
+            persisted.settings.app_lock_pin =
+                crate::model::hash_app_lock_pin(&persisted.settings.app_lock_pin);
+        }
 
         // Compute the highest existing ID across all persisted entities so `alloc_id()`
         // NEVER collides after a restart, and self-heal any duplicate account IDs already
@@ -867,7 +890,10 @@ impl ObsidianApp {
             locked,
             lock_pin_input: String::new(),
             lock_error: None,
+            lock_failed_attempts: 0,
+            lock_cooldown_until: None,
             last_activity_at: Instant::now(),
+            journal_drained_seq: live_journal_seq(),
 
             view_anim_start: -10.0,
             settings_anim_start: -10.0,
@@ -1232,6 +1258,16 @@ impl ObsidianApp {
         self.link_statuses
             .insert(account_id, LiveLinkStatus::Offline);
         self.sync_progress.remove(&account_id);
+        self.contacts_sync_inflight.remove(&account_id);
+        self.full_history_queue.retain(|(aid, _)| *aid != account_id);
+        self.media_auto_inflight
+            .retain(|(aid, _)| *aid != account_id);
+        for ((aid, _), st) in &mut self.history_fetch_meta {
+            if *aid == account_id {
+                st.inflight_since = None;
+                st.auto_continue = false;
+            }
+        }
     }
 
     /// Completely clears all chats, contacts, avatars, and local session state for an account
@@ -1420,12 +1456,14 @@ impl ObsidianApp {
             self.pairing_keepalive_until = None;
             crate::android_bridge::stop_pairing_keepalive();
         }
+        let seq_before_drain = live_journal_seq();
         let events = if let Some(live) = &self.live {
             live.waker.set_ctx(ctx.clone());
             live.drain_events()
         } else {
             return;
         };
+        self.journal_drained_seq = self.journal_drained_seq.max(seq_before_drain);
 
         let mut accounts_need_sender_refresh: Vec<u64> = Vec::new();
         let mut accounts_need_dedup: Vec<u64> = Vec::new();
@@ -1473,8 +1511,11 @@ impl ObsidianApp {
                                 self.link_modal_account_id = None;
                             }
                             self.contacts_sync_inflight.insert(account_id);
-                            self.history_fetch_meta
-                                .retain(|(aid, _), _| *aid != account_id);
+                            for ((aid, _), st) in &mut self.history_fetch_meta {
+                                if *aid == account_id {
+                                    st.inflight_since = None;
+                                }
+                            }
                             if let Some(live) = &self.live {
                                 live.send(LiveCommand::SyncContactsAndGroups { account_id });
                                 // Also enrich any already-persisted chats on reconnect
@@ -1504,7 +1545,8 @@ impl ObsidianApp {
                         }
                     }
                     let is_logged_out = matches!(status, LiveLinkStatus::LoggedOut);
-                    let just_connected = matches!(status, LiveLinkStatus::Connected { .. });
+                    let just_connected =
+                        matches!(status, LiveLinkStatus::Connected { .. }) && !was_connected;
                     if matches!(
                         status,
                         LiveLinkStatus::PairCode { .. }
@@ -1567,7 +1609,6 @@ impl ObsidianApp {
                         {
                             self.preload_chat_media(account_id, active_cid);
                         }
-                        self.queue_all_chats_history_sync(account_id);
                         // Automatically recover any messages decrypted into the SQLite session
                         // store during the last 72h that didn't finish flushing to state.json.
                         self.request_missed_message_recovery(account_id, None, false);
@@ -2316,8 +2357,12 @@ impl ObsidianApp {
                 } => {
                     self.media_auto_inflight
                         .remove(&(account_id, wa_id.clone()));
-                    self.media_auto_failed_at
-                        .insert((account_id, wa_id.clone()), Instant::now());
+                    let entry = self
+                        .media_auto_failed_at
+                        .entry((account_id, wa_id.clone()))
+                        .or_insert((Instant::now(), 0));
+                    entry.0 = Instant::now();
+                    entry.1 = entry.1.saturating_add(1);
                     self.log(
                         "WARN",
                         format!(
@@ -2679,9 +2724,14 @@ impl ObsidianApp {
         }
         let mut ids = allocs.into_iter();
 
+        let mut repaired_jids: HashSet<String> = HashSet::new();
         for item in &batch {
-            self.history_repair_inflight
-                .remove(&(account_id, item.jid.clone()));
+            if self
+                .history_repair_inflight
+                .remove(&(account_id, item.jid.clone()))
+            {
+                repaired_jids.insert(item.jid.clone());
+            }
         }
 
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
@@ -2744,6 +2794,13 @@ impl ObsidianApp {
                 existing.pinned = item.pinned;
                 existing.muted = item.muted;
                 existing.archived = item.archived;
+                let mut wa_id_index: HashMap<String, usize> =
+                    HashMap::with_capacity(existing.messages.len());
+                for (idx, m) in existing.messages.iter().enumerate() {
+                    if let Some(wid) = m.wa_id.as_deref().filter(|w| !w.is_empty()) {
+                        wa_id_index.insert(wid.to_owned(), idx);
+                    }
+                }
                 let mut added_any = false;
                 for lm in item.messages {
                     if !lm.outgoing {
@@ -2775,11 +2832,8 @@ impl ObsidianApp {
                     // If this historical message is already saved in state.json, merge its
                     // per-user receipts, sender_jid, resolved sender, and status rather than skipping!
                     if !lm.wa_id.is_empty() {
-                        if let Some(prev) = existing
-                            .messages
-                            .iter_mut()
-                            .find(|m| m.wa_id.as_deref() == Some(lm.wa_id.as_str()))
-                        {
+                        if let Some(&prev_idx) = wa_id_index.get(lm.wa_id.as_str()) {
+                            let prev = &mut existing.messages[prev_idx];
                             if prev.sender_jid.is_none() && lm.sender_jid.is_some() {
                                 prev.sender_jid = lm.sender_jid.clone();
                             }
@@ -2833,6 +2887,10 @@ impl ObsidianApp {
                         ) {
                             qr.author = resolved;
                         }
+                    }
+                    let new_msg_idx = existing.messages.len();
+                    if !lm.wa_id.is_empty() {
+                        wa_id_index.insert(lm.wa_id.clone(), new_msg_idx);
                     }
                     existing.messages.push(Message {
                         id: ids.next().unwrap_or(0),
@@ -3033,13 +3091,15 @@ impl ObsidianApp {
             if acc.active_chat_id.is_none() {
                 acc.active_chat_id = Some(chat_id);
             }
-            batch_outcomes.push((
-                item_jid_key,
-                item_alt_key,
-                matched_chat_wa_jid,
-                chat_id,
-                added_count,
-            ));
+            if !(added_count == 0 && repaired_jids.contains(&item_jid_key)) {
+                batch_outcomes.push((
+                    item_jid_key,
+                    item_alt_key,
+                    matched_chat_wa_jid,
+                    chat_id,
+                    added_count,
+                ));
+            }
         }
         // Heal any duplicate LID/PN chats and keep conversations sorted with newest activity first
         merge_duplicate_chats(acc);
@@ -3618,11 +3678,12 @@ impl ObsidianApp {
         }
         self.dirty = false;
         self.last_save_at = std::time::Instant::now();
+        crate::live::set_bg_app_locked(self.locked);
         crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
         let Some(path) = self.state_path.clone() else {
             return;
         };
-        let journal_seq = live_journal_seq();
+        let journal_seq = self.journal_drained_seq;
         let state = PersistedState {
             settings: self.settings.clone(),
             accounts: self.accounts.clone(),
@@ -3644,11 +3705,12 @@ impl ObsidianApp {
         }
         self.dirty = false;
         self.last_save_at = std::time::Instant::now();
+        crate::live::set_bg_app_locked(self.locked);
         crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
         let Some(path) = self.state_path.clone() else {
             return;
         };
-        let journal_seq = live_journal_seq();
+        let journal_seq = self.journal_drained_seq;
         let state = PersistedState {
             settings: self.settings.clone(),
             accounts: self.accounts.clone(),
@@ -3752,6 +3814,24 @@ impl ObsidianApp {
 
         self.link_statuses.remove(&id);
         self.sync_progress.remove(&id);
+        self.scheduled_messages.retain(|sm| sm.account_id != id);
+        self.reminders.retain(|rm| rm.account_id != id);
+        self.pending_receipts.retain(|(aid, _), _| *aid != id);
+        self.pending_pair_phone.remove(&id);
+        self.webview_url_inputs.remove(&id);
+        if self.split_pane.is_some_and(|(aid, _)| aid == id) {
+            self.split_pane = None;
+        }
+        if self
+            .lightbox_image
+            .as_ref()
+            .is_some_and(|lb| lb.account_id == id)
+        {
+            self.lightbox_image = None;
+        }
+        if self.mobile_inbox_account == Some(id) {
+            self.mobile_inbox_account = None;
+        }
         if self.link_modal_account_id == Some(id) {
             self.link_modal_account_id = None;
         }
@@ -3804,7 +3884,10 @@ impl ObsidianApp {
             }
             self.replying_to = None;
             self.editing_message_id = None;
-            self.playing_voice_id = None;
+            if self.playing_voice_id.take().is_some() {
+                self.audio_player.stop();
+                self.voice_progress = 0.0;
+            }
             self.log("INFO", format!("Switched active profile to '{name}'."));
             self.dirty = true;
         }
@@ -4427,29 +4510,14 @@ impl ObsidianApp {
             scheduled_messages: self.scheduled_messages.clone(),
             reminders: self.reminders.clone(),
         };
-        let raw_dir = self.settings.download_folder.trim();
-        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(rest))
-                .unwrap_or_else(|_| crate::model::app_data_dir().join("backups"))
-        } else if !raw_dir.is_empty() {
-            PathBuf::from(raw_dir)
-        } else {
-            crate::model::app_data_dir().join("backups")
-        };
+        let dir = crate::model::resolve_download_dir(&self.settings.download_folder);
         let _ = std::fs::create_dir_all(&dir);
         let ts = chrono::Local::now().format("%Y-%m-%d-%H%M");
         let fname = format!("onyxhub-backup-{ts}.json");
         let full = dir.join(&fname);
         match serde_json::to_string_pretty(&state) {
-            Ok(json) => match std::fs::write(&full, json.as_bytes()) {
+            Ok(json) => match crate::model::write_private_file(&full, json.as_bytes()) {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o600));
-                    }
                     self.record_download_at(&fname, json.len() as u64, &full.to_string_lossy());
                     self.push_toast(
                         "Backup Exported",
@@ -4570,12 +4638,58 @@ impl ObsidianApp {
                     );
                     return;
                 }
-                self.settings = restored.settings;
+                let mut sanitized_settings = restored.settings;
+                // Sanitize security-sensitive settings from imported backups so an untrusted
+                // backup cannot silently inject a MitM proxy, CSS exfiltration, or HTTP API URL.
+                sanitized_settings.webview_proxy_url.clear();
+                sanitized_settings.custom_web_css.clear();
+                let w_url = sanitized_settings.whisper_api_url.trim();
+                if !w_url.is_empty()
+                    && !w_url.starts_with("https://")
+                    && !w_url.starts_with("http://127.0.0.1")
+                    && !w_url.starts_with("http://localhost")
+                {
+                    sanitized_settings.whisper_api_url.clear();
+                }
+                if sanitized_settings.app_lock_enabled
+                    && !sanitized_settings.app_lock_pin.trim().is_empty()
+                    && !sanitized_settings.app_lock_pin.starts_with("pbkdf2$")
+                {
+                    sanitized_settings.app_lock_pin =
+                        crate::model::hash_app_lock_pin(&sanitized_settings.app_lock_pin);
+                }
+                self.settings = sanitized_settings;
                 self.accounts = restored.accounts;
                 self.active_account_id = restored.active_account_id;
                 self.downloads = restored.downloads;
                 self.scheduled_messages = restored.scheduled_messages;
                 self.reminders = restored.reminders;
+                // Recompute next_id strictly above every restored ID to prevent collisions.
+                let mut max_id = self.next_id;
+                for acc in &self.accounts {
+                    max_id = max_id.max(acc.id);
+                    for chat in &acc.chats {
+                        max_id = max_id.max(chat.id);
+                        for m in &chat.messages {
+                            max_id = max_id.max(m.id);
+                        }
+                    }
+                }
+                for d in &self.downloads {
+                    max_id = max_id.max(d.id);
+                }
+                for sm in &self.scheduled_messages {
+                    max_id = max_id.max(sm.id);
+                }
+                for rm in &self.reminders {
+                    max_id = max_id.max(rm.id);
+                }
+                self.next_id = max_id.saturating_add(1);
+                self.split_pane = None;
+                self.lightbox_image = None;
+                self.mobile_inbox_account = None;
+                self.message_info_target = None;
+                self.forward_target = None;
                 self.last_applied_palette_key = None;
                 self.dirty = true;
                 self.flush_save_sync();
@@ -4613,32 +4727,15 @@ impl ObsidianApp {
             scheduled_messages: self.scheduled_messages.clone(),
             reminders: self.reminders.clone(),
         };
-        let raw_dir = self.settings.download_folder.trim();
-        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(rest))
-                .unwrap_or_else(|_| crate::model::app_data_dir().join("backups"))
-        } else if !raw_dir.is_empty() {
-            PathBuf::from(raw_dir)
-        } else {
-            crate::model::app_data_dir().join("backups")
-        };
+        let dir = crate::model::resolve_download_dir(&self.settings.download_folder);
         let _ = std::fs::create_dir_all(&dir);
         let ts = chrono::Local::now().format("%Y-%m-%d-%H%M");
         let fname = format!("onyxhub-backup-{ts}.obsbackup");
         let full = dir.join(&fname);
         match serde_json::to_vec(&state) {
             Ok(json) => match encrypt_backup_bytes(&json, &password) {
-                Ok(blob) => match std::fs::write(&full, &blob) {
+                Ok(blob) => match crate::model::write_private_file(&full, &blob) {
                     Ok(()) => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                &full,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
-                        }
                         self.record_download_at(&fname, blob.len() as u64, &full.to_string_lossy());
                         self.backup_password_input.clear();
                         self.push_toast(
@@ -4923,6 +5020,16 @@ impl ObsidianApp {
     }
 
     pub fn attach_file_from_path(&mut self, path: PathBuf) {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 64 * 1024 * 1024 {
+                self.push_toast(
+                    "File Too Large",
+                    "WhatsApp attachments must be 64 MB or smaller.",
+                    "Media",
+                );
+                return;
+            }
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             self.push_toast(
                 "Could Not Read File",
@@ -5260,9 +5367,7 @@ impl ObsidianApp {
                         let needs_dl = match m.media_path.as_deref() {
                             None | Some("") => true,
                             Some(p) => {
-                                p.contains("_thumb_")
-                                    || matches!(self.media_textures.get(p), Some(None))
-                                    || !std::path::Path::new(p).is_file()
+                                p.contains("_thumb_") || !std::path::Path::new(p).is_file()
                             }
                         };
                         needs_dl.then(|| {
@@ -5305,20 +5410,8 @@ impl ObsidianApp {
             .remove(&(account_id, wa_id.clone()));
         self.media_auto_inflight
             .insert((account_id, wa_id.clone()));
-        let dl_dir = if save_to_downloads {
-            let raw = self.settings.download_folder.trim();
-            let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-                std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(|h| PathBuf::from(h).join(rest))
-                    .unwrap_or_else(|| PathBuf::from(raw))
-            } else {
-                PathBuf::from(raw)
-            };
-            Some(expanded)
-        } else {
-            None
-        };
+        let dl_dir = save_to_downloads
+            .then(|| crate::model::resolve_download_dir(&self.settings.download_folder));
         live.send(LiveCommand::DownloadMedia {
             account_id,
             chat_jid,
@@ -5366,9 +5459,16 @@ impl ObsidianApp {
         if let Some(path_str) = media_path {
             let path = PathBuf::from(&path_str);
             if path.is_file() {
-                let _ = self.audio_player.play(&path, 0.0, self.voice_speed);
-                self.playing_voice_id = Some(msg_id);
-                self.voice_progress = 0.0;
+                if self.audio_player.play(&path, 0.0, self.voice_speed) {
+                    self.playing_voice_id = Some(msg_id);
+                    self.voice_progress = 0.0;
+                } else {
+                    self.push_toast(
+                        "Audio Playback Unavailable",
+                        "Could not start audio playback on this device.",
+                        "Audio",
+                    );
+                }
                 return;
             }
         }
@@ -5419,9 +5519,16 @@ impl ObsidianApp {
             let path = PathBuf::from(&path_str);
             if path.is_file() {
                 let start = (dur_secs.max(1) as f32) * frac;
-                let _ = self.audio_player.play(&path, start, self.voice_speed);
-                self.playing_voice_id = Some(msg_id);
-                self.voice_progress = frac;
+                if self.audio_player.play(&path, start, self.voice_speed) {
+                    self.playing_voice_id = Some(msg_id);
+                    self.voice_progress = frac;
+                } else {
+                    self.push_toast(
+                        "Audio Playback Unavailable",
+                        "Could not start audio playback on this device.",
+                        "Audio",
+                    );
+                }
                 return;
             }
         }
@@ -5674,6 +5781,11 @@ impl ObsidianApp {
         if self.gif_sending {
             return;
         }
+        let target_account_id = self.active_account_id;
+        let Some(target_chat_id) = self.active_account().and_then(|a| a.active_chat_id) else {
+            return;
+        };
+        let target_reply = self.replying_to.take();
         self.gif_sending = true;
         let thumb_path = self.gif_thumb_paths.get(&item.preview_url).cloned();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5690,14 +5802,26 @@ impl ObsidianApp {
             .spawn(move || {
                 let res = fetch_tenor_media_bytes(&send_url, 8 * 1024 * 1024).map(|bytes| {
                     let thumb_bytes = thumb_path.and_then(|p| std::fs::read(p).ok());
-                    (title, bytes, is_mp4, thumb_bytes)
+                    (
+                        target_account_id,
+                        target_chat_id,
+                        target_reply,
+                        title,
+                        bytes,
+                        is_mp4,
+                        thumb_bytes,
+                    )
                 });
                 let _ = tx.send(res);
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_send_gif(
         &mut self,
+        account_id: u64,
+        chat_id: u64,
+        reply: Option<QuotedReply>,
         title: String,
         bytes: Vec<u8>,
         is_mp4: bool,
@@ -5705,8 +5829,6 @@ impl ObsidianApp {
     ) {
         let msg_id = self.alloc_id();
         let time = now_hhmm();
-        let reply = self.replying_to.take();
-        let account_id = self.active_account_id;
         let is_live_connected = self.link_status(account_id).is_connected();
 
         // Persist a WebP/GIF preview thumbnail in media cache so the sent GIF renders inline immediately
@@ -5732,9 +5854,8 @@ impl ObsidianApp {
         };
 
         let mut live_target: Option<String> = None;
-        if let Some(acc) = self.active_account_mut() {
-            if let Some(chat_id) = acc.active_chat_id {
-                if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
                     if is_live_connected {
                         live_target = chat.wa_jid.clone();
                     }
@@ -5786,7 +5907,6 @@ impl ObsidianApp {
                 acc.chats
                     .sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
                 acc.chats.sort_by_key(|a| !a.pinned);
-            }
         }
 
         if let Some(jid) = live_target {
@@ -6004,10 +6124,10 @@ impl ObsidianApp {
         }
         if let Some(rx) = &self.gif_send_rx {
             match rx.try_recv() {
-                Ok(Ok((title, bytes, is_mp4, thumb_bytes))) => {
+                Ok(Ok((aid, cid, reply, title, bytes, is_mp4, thumb_bytes))) => {
                     self.gif_send_rx = None;
                     self.gif_sending = false;
-                    self.finish_send_gif(title, bytes, is_mp4, thumb_bytes);
+                    self.finish_send_gif(aid, cid, reply, title, bytes, is_mp4, thumb_bytes);
                     ctx.request_repaint();
                 }
                 Ok(Err(err)) => {
@@ -6329,8 +6449,10 @@ impl ObsidianApp {
                     chat_id,
                     text,
                 } => {
-                    self.send_quick_reply(account_id, chat_id, &text);
-                    ctx.request_repaint();
+                    if !self.locked {
+                        self.send_quick_reply(account_id, chat_id, &text);
+                        ctx.request_repaint();
+                    }
                 }
                 NotificationReplyEvent::OpenChat {
                     account_id,
@@ -6350,10 +6472,21 @@ impl ObsidianApp {
             let now_ts = chrono::Utc::now().timestamp();
             if !self.scheduled_messages.is_empty() {
                 let mut due = Vec::new();
+                let statuses = self.link_statuses.clone();
+                let has_live = self.live.is_some();
                 self.scheduled_messages.retain(|sm| {
                     if sm.send_at_secs <= now_ts {
-                        due.push(sm.clone());
-                        false
+                        let connected = !has_live
+                            || statuses
+                                .get(&sm.account_id)
+                                .is_some_and(|s| s.is_connected());
+                        if connected {
+                            due.push(sm.clone());
+                            false
+                        } else {
+                            // Keep queued until WhatsApp reconnects instead of silently dropping!
+                            true
+                        }
                     } else {
                         true
                     }
@@ -6380,33 +6513,46 @@ impl ObsidianApp {
                     }
                 });
                 for rm in due_rem {
-                    let title = format!("Reminder · {}", rm.chat_name);
-                    let body = format!("{}: {}", rm.sender, rm.preview);
-                    self.push_message_toast(
-                        title.clone(),
-                        body.clone(),
-                        "Reminder",
-                        rm.account_id,
-                        rm.chat_id,
-                    );
-                    if let Some(hub) = &self.notif_hub {
-                        hub.notify(
-                            title,
-                            body,
-                            Some((rm.account_id, rm.chat_id)),
-                            format!("Reply to {}…", rm.chat_name),
-                        );
+                    let hide_locked = self.locked && self.settings.notify_hide_when_locked;
+                    let title = if hide_locked {
+                        "OnyxHub Reminder".to_owned()
                     } else {
-                        send_os_notification(title, body);
+                        format!("Reminder · {}", rm.chat_name)
+                    };
+                    let body = if hide_locked {
+                        "You have a message reminder".to_owned()
+                    } else {
+                        format!("{}: {}", rm.sender, rm.preview)
+                    };
+                    if !hide_locked {
+                        self.push_message_toast(
+                            title.clone(),
+                            body.clone(),
+                            "Reminder",
+                            rm.account_id,
+                            rm.chat_id,
+                        );
                     }
-                    if self.settings.notification_sound && !self.settings.global_mute {
-                        let tone = self
-                            .accounts
-                            .iter()
-                            .find(|a| a.id == rm.account_id)
-                            .map(|a| a.notify_sound)
-                            .unwrap_or_default();
-                        play_notification_tone(tone);
+                    if self.settings.notifications_enabled && !self.settings.global_mute {
+                        if let Some(hub) = &self.notif_hub {
+                            hub.notify(
+                                title,
+                                body,
+                                (!hide_locked).then_some((rm.account_id, rm.chat_id)),
+                                format!("Reply to {}…", rm.chat_name),
+                            );
+                        } else {
+                            send_os_notification(title, body);
+                        }
+                        if self.settings.notification_sound {
+                            let tone = self
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == rm.account_id)
+                                .map(|a| a.notify_sound)
+                                .unwrap_or_default();
+                            play_notification_tone(tone);
+                        }
                     }
                     self.dirty = true;
                     ctx.request_repaint();
@@ -6997,7 +7143,7 @@ impl ObsidianApp {
                         .find(|m| m.wa_id.as_deref().is_some_and(|id| !id.is_empty()))
                 }?;
                 let anchor_id = anchor.wa_id.clone()?;
-                let ts_ms = (anchor.timestamp_secs.max(1)) * 1000;
+                let ts_ms = anchor.timestamp_secs.max(1).saturating_mul(1000);
                 Some((chat_jid, anchor_id, anchor.outgoing, ts_ms))
             });
 
@@ -7360,7 +7506,7 @@ impl ObsidianApp {
                     .iter()
                     .find(|m| m.wa_id.as_deref().is_some_and(|id| !id.is_empty()))?;
                 let anchor_id = anchor.wa_id.clone()?;
-                let ts_ms = (anchor.timestamp_secs.max(1)) * 1000;
+                let ts_ms = anchor.timestamp_secs.max(1).saturating_mul(1000);
                 Some((chat_jid, anchor_id, anchor.outgoing, ts_ms, chat.messages.len()))
             });
         let Some((chat_jid, anchor_msg_id, anchor_from_me, anchor_timestamp_ms, msg_count)) = req
@@ -7449,11 +7595,11 @@ impl ObsidianApp {
             return;
         }
         self.request_contacts_sync(account_id, false);
-        if show_toast {
-            for ((aid, _), st) in &mut self.history_fetch_meta {
-                if *aid == account_id {
-                    st.exhausted = false;
-                }
+        for ((aid, _), st) in &mut self.history_fetch_meta {
+            if *aid == account_id {
+                st.exhausted = false;
+                st.last_attempt_at = None;
+                st.pages_loaded = 0;
             }
         }
         self.queue_all_chats_history_sync(account_id);
@@ -7482,7 +7628,8 @@ impl ObsidianApp {
             .values()
             .filter(|s| s.inflight_since.is_some())
             .count();
-        while active_inflight < 2 {
+        let max_concurrent = if cfg!(target_os = "android") { 1 } else { 2 };
+        while active_inflight < max_concurrent {
             let Some((acc_id, cid)) = self.full_history_queue.pop_front() else {
                 break;
             };
@@ -7843,6 +7990,7 @@ impl ObsidianApp {
 
         let mut live_send_target: Option<(String, String, Option<QuotedReply>)> = None;
         let mut live_edit_target: Option<(String, String, String)> = None;
+        let mut offline_live_warning = false;
 
         {
             let Some(acc) = self.active_account_mut() else {
@@ -7859,10 +8007,16 @@ impl ObsidianApp {
             if text.is_empty() {
                 return;
             }
-            chat.draft.clear();
-            crate::android_bridge::sync_ime_text("", 0);
-
-            if let Some(edit_id) = editing_id {
+            if has_live_mgr && chat.wa_jid.is_some() && !is_live {
+                // Do not silently drop messages or fake a sent checkmark while WhatsApp is offline.
+                offline_live_warning = true;
+            } else {
+                chat.draft.clear();
+                crate::android_bridge::sync_ime_text("", 0);
+            }
+            if offline_live_warning {
+                // Keep the user's draft intact so they can tap Send again once reconnected.
+            } else if let Some(edit_id) = editing_id {
                 if let Some(existing) = chat.messages.iter_mut().find(|m| m.id == edit_id) {
                     existing.body = text.clone();
                     existing.edited = true;
@@ -7946,6 +8100,14 @@ impl ObsidianApp {
                     }
                 }
             }
+        }
+        if offline_live_warning {
+            self.push_toast(
+                "WhatsApp Reconnecting",
+                "Wait for WhatsApp to reconnect before sending — your draft was kept.",
+                "Offline",
+            );
+            return;
         }
         self.composer_long_press = None;
         self.composer_action_bar_open = false;
@@ -8069,15 +8231,7 @@ impl ObsidianApp {
                 safe_name
             }
         );
-        let raw_dir = self.settings.download_folder.trim();
-        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(rest))
-                .unwrap_or_else(|| PathBuf::from(raw_dir))
-        } else {
-            PathBuf::from(raw_dir)
-        };
+        let dir = crate::model::resolve_download_dir(&self.settings.download_folder);
         let _ = std::fs::create_dir_all(&dir);
         let dest = dir.join(&fname);
         match std::fs::write(&dest, content.as_bytes()) {
@@ -8440,6 +8594,21 @@ impl ObsidianApp {
                 } else {
                     chat.messages.remove(pos);
                     rebuild_date_headers(&mut chat.messages);
+                    if chat.pinned_message_id == Some(msg_id) {
+                        chat.pinned_message_id = None;
+                    }
+                    if let Some(last_m) = chat.messages.last() {
+                        chat.last_timestamp_secs = last_m.timestamp_secs;
+                        chat.last_time = last_m.timestamp.clone();
+                    } else {
+                        chat.last_timestamp_secs = 0;
+                        chat.last_time.clear();
+                    }
+                }
+                if self.playing_voice_id == Some(msg_id) {
+                    self.playing_voice_id = None;
+                    self.audio_player.stop();
+                    self.voice_progress = 0.0;
                 }
                 self.dirty = true;
             }
@@ -9705,7 +9874,8 @@ fn resolve_history_fetch_outcomes(
                     } else {
                         st.pages_loaded = st.pages_loaded.saturating_add(1);
                         st.exhausted = false;
-                        if st.auto_continue && st.pages_loaded < 200 {
+                        let max_pages = if cfg!(target_os = "android") { 20 } else { 80 };
+                        if st.auto_continue && st.pages_loaded < max_pages {
                             st.last_attempt_at = None;
                             chats_to_continue.push((account_id, chat_id));
                         }
@@ -10948,20 +11118,12 @@ static STATE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn write_state_atomic(path: &PathBuf, state: &PersistedState) -> bool {
     let _guard = STATE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string(state) {
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            if std::fs::rename(&tmp, path).is_ok() {
-                return true;
-            }
+        if crate::model::write_private_file(&tmp, json.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, path).is_ok()
+        {
+            return true;
         }
     }
     false
@@ -11005,7 +11167,7 @@ fn should_queue_auto_download(
     wa_id: &str,
     spec: &MediaDownloadSpec,
     inflight: &HashSet<(u64, String)>,
-    failed_at: &HashMap<(u64, String), Instant>,
+    failed_at: &HashMap<(u64, String), (Instant, u8)>,
     now: Instant,
 ) -> bool {
     if !is_connected || wa_id.is_empty() || !matches!(spec.kind, MediaKind::Image | MediaKind::Sticker)
@@ -11018,8 +11180,11 @@ fn should_queue_auto_download(
     if inflight.contains(&(account_id, wa_id.to_owned())) {
         return false;
     }
-    if let Some(ts) = failed_at.get(&(account_id, wa_id.to_owned())) {
-        if now.duration_since(*ts) < std::time::Duration::from_secs(15) {
+    if let Some(&(ts, attempts)) = failed_at.get(&(account_id, wa_id.to_owned())) {
+        if attempts >= 2 {
+            return false;
+        }
+        if now.duration_since(ts) < std::time::Duration::from_secs(20) {
             return false;
         }
     }
@@ -12278,7 +12443,7 @@ mod perf_tests {
         ));
 
         inflight.clear();
-        failed_at.insert((1, "WID_FAIL".to_owned()), now);
+        failed_at.insert((1, "WID_FAIL".to_owned()), (now, 1));
         assert!(!should_queue_auto_download(
             true,
             1,
@@ -12286,7 +12451,7 @@ mod perf_tests {
             &img_spec,
             &inflight,
             &failed_at,
-            now + std::time::Duration::from_secs(10)
+            now + std::time::Duration::from_secs(15)
         ));
         assert!(should_queue_auto_download(
             true,
@@ -12295,7 +12460,18 @@ mod perf_tests {
             &img_spec,
             &inflight,
             &failed_at,
-            now + std::time::Duration::from_secs(16)
+            now + std::time::Duration::from_secs(21)
+        ));
+        // Second failure stops auto-retrying until a manual tap clears failed_at.
+        failed_at.insert((1, "WID_FAIL".to_owned()), (now, 2));
+        assert!(!should_queue_auto_download(
+            true,
+            1,
+            "WID_FAIL",
+            &img_spec,
+            &inflight,
+            &failed_at,
+            now + std::time::Duration::from_secs(3600)
         ));
     }
 
@@ -12514,5 +12690,27 @@ mod perf_tests {
         assert!(!can_start_history_fetch(&failed, false, now + Duration::from_secs(5)));
         assert!(can_start_history_fetch(&failed, true, now + Duration::from_secs(5)));
         assert!(can_start_history_fetch(&failed, false, now + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn resolve_download_dir_handles_empty_and_tilde_safely() {
+        let empty = crate::model::resolve_download_dir("   ");
+        assert!(empty.ends_with("downloads"));
+        let tilde = crate::model::resolve_download_dir("~/Downloads/OnyxHub");
+        assert!(!tilde.to_string_lossy().starts_with("~/"));
+        let abs = crate::model::resolve_download_dir("/tmp/onyxhub-dl");
+        assert_eq!(abs, std::path::PathBuf::from("/tmp/onyxhub-dl"));
+    }
+
+    #[test]
+    fn app_lock_pin_hashing_and_verification_work() {
+        let hashed = crate::model::hash_app_lock_pin("4829");
+        assert!(hashed.starts_with("pbkdf2$"));
+        assert!(!hashed.contains("4829"));
+        assert!(crate::model::verify_app_lock_pin(&hashed, "4829"));
+        assert!(!crate::model::verify_app_lock_pin(&hashed, "1234"));
+        // Legacy plaintext fallback still verifies
+        assert!(crate::model::verify_app_lock_pin("1234", "1234"));
+        assert!(!crate::model::verify_app_lock_pin("1234", "9999"));
     }
 }

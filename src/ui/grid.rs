@@ -331,21 +331,30 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(egui::Align::Center),
                                                         |ui| {
-                                                            let st = if !acc.enabled {
-                                                                "Offline"
-                                                            } else if acc.muted {
-                                                                "Muted"
+                                                            let (st, st_col) = if !acc.enabled {
+                                                                ("Disabled", palette.dim)
+                                                            } else if acc.provider.is_web_app() {
+                                                                match teams_statuses.get(&acc.id) {
+                                                                    Some(crate::teams::TeamsStatus::Running) => ("Running", palette.accent),
+                                                                    Some(crate::teams::TeamsStatus::Error(_)) => ("Error", palette.danger),
+                                                                    _ if acc.muted => ("Muted", palette.dim),
+                                                                    _ => ("Ready", palette.secondary),
+                                                                }
                                                             } else {
-                                                                "Connected"
+                                                                match statuses.get(&acc.id) {
+                                                                    Some(crate::live::LiveLinkStatus::Connected { .. }) if acc.muted => ("Muted", palette.dim),
+                                                                    Some(crate::live::LiveLinkStatus::Connected { .. }) => ("Connected", palette.accent),
+                                                                    Some(crate::live::LiveLinkStatus::Connecting | crate::live::LiveLinkStatus::Paired { .. }) => ("Connecting", palette.warning),
+                                                                    Some(crate::live::LiveLinkStatus::Error(_)) => ("Error", palette.danger),
+                                                                    Some(crate::live::LiveLinkStatus::LoggedOut) => ("Logged Out", palette.dim),
+                                                                    Some(crate::live::LiveLinkStatus::Disconnected(_)) => ("Reconnecting", palette.warning),
+                                                                    _ => ("Offline", palette.dim),
+                                                                }
                                                             };
                                                             ui.label(
                                                                 RichText::new(st)
                                                                     .size(11.5)
-                                                                    .color(if acc.enabled && !acc.muted {
-                                                                        palette.accent
-                                                                    } else {
-                                                                        palette.dim
-                                                                    }),
+                                                                    .color(st_col),
                                                             );
                                                         },
                                                     );

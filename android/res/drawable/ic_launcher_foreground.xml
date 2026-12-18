@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <!-- Centered inside the 66dp Material You adaptive safe zone -->
+    <group
+        android:pivotX="128"
+        android:pivotY="128"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <!-- Pitch-black faceted obsidian bubble with crimson rim -->
+        <path
+            android:fillColor="#09090B"
+            android:strokeColor="#E5192B"
+            android:strokeWidth="11"
+            android:strokeLineJoin="round"
+            android:pathData="M128,11 L227,70 L227,174 L128,227 L80,204 L24,236 L43,178 L29,169 L29,70 Z" />
+        <path
+            android:fillColor="#20171B"
+            android:pathData="M128,24 L41,76 L128,123 Z" />
+        <path
+            android:fillColor="#151013"
+            android:pathData="M128,24 L215,76 L128,123 Z" />
+        <path
+            android:fillColor="#220B0F"
+            android:pathData="M215,76 L215,166 L128,213 L128,123 Z" />
+        <!-- Crimson chat-tail shard -->
+        <path
+            android:fillColor="#E5192B"
+            android:pathData="M56,174 L84,193 L36,225 Z" />
+        <!-- Inner crimson crystal core -->
+        <path
+            android:fillColor="#DC1428"
+            android:strokeColor="#FF7A86"
+            android:strokeWidth="5"
+            android:strokeLineJoin="round"
+            android:pathData="M128,59 L181,100 L167,162 L128,183 L89,162 L75,100 Z" />
+        <path
+            android:fillColor="#FF5263"
+            android:fillAlpha="0.40"
+            android:pathData="M128,59 L181,100 L128,123 Z" />
+        <path
+            android:fillColor="#4A050C"
+            android:fillAlpha="0.50"
+            android:pathData="M128,123 L167,162 L128,183 Z" />
+        <!-- Specular top ridge -->
+        <path
+            android:strokeColor="#FF8A95"
+            android:strokeWidth="4"
+            android:pathData="M128,24 L128,59" />
+        <!-- Three crisp white message dots -->
+        <path
+            android:fillColor="#FFF5F6"
+            android:pathData="M102,109.5 a11.5,11.5 0 1,0 0,23 a11.5,11.5 0 1,0 0,-23 z" />
+        <path
+            android:fillColor="#FFF5F6"
+            android:pathData="M128,109.5 a11.5,11.5 0 1,0 0,23 a11.5,11.5 0 1,0 0,-23 z" />
+        <path
+            android:fillColor="#FFF5F6"
+            android:pathData="M154,109.5 a11.5,11.5 0 1,0 0,23 a11.5,11.5 0 1,0 0,-23 z" />
+    </group>
+</vector>

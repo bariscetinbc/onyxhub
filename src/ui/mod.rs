@@ -24,9 +24,35 @@ impl eframe::App for ObsidianApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "android")]
         if crate::android_bridge::is_activity_destroying() {
+            crate::live::mark_ui_detached();
             self.flush_save_sync();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
+        }
+        // Keep polling system tray actions even when the desktop window is hidden to tray
+        // so "Show OnyxHub" and "Quit OnyxHub" never deadlock on Wayland/macOS/Windows.
+        #[cfg(not(target_os = "android"))]
+        if let Some(tray) = &mut self.tray {
+            for act in tray.poll() {
+                match act {
+                    crate::desktop_services::TrayAction::ShowWindow => {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        ctx.request_repaint();
+                    }
+                    crate::desktop_services::TrayAction::Quit => {
+                        self.flush_save_sync();
+                        self.force_quit = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    crate::desktop_services::TrayAction::ToggleDnd => {
+                        self.settings.global_mute = !self.settings.global_mute;
+                        self.dirty = true;
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
         if self.screenshot_path.is_some() {
             if self.screenshot_saved.load(Ordering::SeqCst) {
@@ -185,6 +211,7 @@ impl eframe::App for ObsidianApp {
         if self.last_applied_palette_key != Some(palette_key) {
             self.last_applied_palette_key = Some(palette_key);
             palette.apply_to_ctx(&ctx, is_mobile);
+            crate::android_bridge::android_set_system_bars_light(!palette.dark);
         }
 
         // Reserve safe insets for Android status bar / notch and bottom gesture navigation bar.
@@ -214,6 +241,15 @@ impl eframe::App for ObsidianApp {
                 .exact_size(safe_bottom)
                 .frame(Frame::new().fill(bot_bg).inner_margin(Margin::ZERO))
                 .show(ui, |_ui| {});
+        }
+
+        // Sync lock status with background notifications and hide workspace completely when locked.
+        crate::live::set_bg_app_locked(self.locked);
+        if self.locked {
+            self.teams.hide_all();
+            crate::android_bridge::sync_native_composer(None, true);
+            modals::show_all(self, &ctx, &palette);
+            return;
         }
 
         // Optional Top Menu Bar (desktop only; hidden on mobile/Android for clean Beeper-style chrome)
@@ -743,6 +779,7 @@ impl eframe::App for ObsidianApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::live::mark_ui_detached();
         self.voice_recorder.cancel();
         self.teams.close_all();
         self.flush_save_sync();

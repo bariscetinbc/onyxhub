@@ -2,6 +2,16 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.3.0
+
+### Black & Red Brand Icon Across All Platforms, Android Material 3 Redesign, Security Hardening & Voice/Video Fixes
+- **Black & Red OnyxHub Icon Everywhere**: Replaced the green icon with the new pitch-black and crimson-red faceted OnyxHub icon across Linux (AppImage, `.deb`, `.rpm`, `.flatpak`, `.tar.gz`, XDG desktop & system tray), Windows (embedded `.exe` icon + `.ico`), macOS (`.app` `.icns` bundle icon), Android (all mipmap densities, Material You adaptive & themed monochrome icons, round icon, and crimson notification accent), and the in-app brand emblem.
+- **Android Stability & Material 3 Redesign**: Fixed Android foreground service timeout crashes, background restart loops, JNI exception handling, Activity teardown races, native composer focus/keyboard quirks, and download folder path issues. Upgraded mobile ergonomics with 44dp touch targets, Material 3 bottom navigation and switches, haptic feedback, long-press message actions, edge-to-edge scrollable bottom sheets, native Android document picker, restored mobile voice-note recording, and clean mobile-only settings.
+- **Voice Recordings & Video Playback**: Verified and hardened voice-note playback and recording across Linux, Windows, macOS, and Android (including proper `AudioAttributes`, playback-speed handling, automatic media/audio player fallback, and Android MIME types for video/audio sharing and playback).
+- **Security Hardening & Reliability**: Upgraded App Lock PIN storage to salted PBKDF2-HMAC-SHA256 with brute-force lockout and an opaque lock screen hiding chats underneath, hardened encrypted backups to 600,000 PBKDF2 iterations (backwards-compatible with V1 backups), enforced `0o700`/`0o600` private permissions on session databases and logs, added SHA-256 verification against `SHA256SUMS.txt` in the updater, tightened Android WebView & `FileProvider` isolation (`allowBackup="false"`, `usesCleartextTraffic="false"`, origin-scoped permissions), fixed infinite media download retries, and resolved offline send/schedule edge cases.
+
+---
+
 ## v3.2.5
 
 ### Full Contacts & History Sync, Instant Image Loading, Desktop Unified Inbox & Beeper Favorites

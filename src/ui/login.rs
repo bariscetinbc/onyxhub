@@ -12,10 +12,10 @@ use crate::theme::{Palette, lerp_color, paint_zap_account_badge};
 /// Renders ZapFast's centered native WhatsApp login card inside the main workspace pane.
 pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let active_id = app.active_account_id;
-    let (acc_name, acc_color, acc_enabled) = app
+    let (acc_name, acc_enabled) = app
         .active_account()
-        .map(|a| (a.name.clone(), a.color(), a.enabled))
-        .unwrap_or_else(|| ("Personal".to_owned(), palette.accent, true));
+        .map(|a| (a.name.clone(), a.enabled))
+        .unwrap_or_else(|| ("Personal".to_owned(), true));
     let status = app.link_status(active_id);
     let sync_pct = app.sync_progress.get(&active_id).copied();
     let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
@@ -81,7 +81,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             ui.painter(),
                                             logo.center(),
                                             16.0,
-                                            acc_color,
+                                            Color32::from_rgb(0xe5, 0x19, 0x2b),
                                             acc_enabled,
                                         );
                                         ui.vertical(|ui| {

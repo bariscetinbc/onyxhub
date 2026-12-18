@@ -51,6 +51,9 @@ public final class OnyxBiometricHelper {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (activity.isFinishing() || (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed())) {
+                    return;
+                }
                 try {
                     cancel();
                     final CancellationSignal signal = new CancellationSignal();
@@ -143,7 +146,7 @@ public final class OnyxBiometricHelper {
                 return false;
             }
             int res = bm.canAuthenticate(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK
+                BiometricManager.Authenticators.BIOMETRIC_STRONG
                     | BiometricManager.Authenticators.DEVICE_CREDENTIAL
             );
             return res == BiometricManager.BIOMETRIC_SUCCESS;
@@ -151,7 +154,7 @@ public final class OnyxBiometricHelper {
 
         static void applyAllowedAuthenticators(BiometricPrompt.Builder builder) {
             builder.setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK
+                BiometricManager.Authenticators.BIOMETRIC_STRONG
                     | BiometricManager.Authenticators.DEVICE_CREDENTIAL
             );
         }

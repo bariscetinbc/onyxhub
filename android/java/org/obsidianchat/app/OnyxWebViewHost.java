@@ -22,9 +22,11 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -58,6 +60,24 @@ public final class OnyxWebViewHost {
     private OnyxWebViewHost() {
     }
 
+    public static void clearSessionData() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            if (cm != null) {
+                cm.removeAllCookies(null);
+                cm.flush();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            WebStorage ws = WebStorage.getInstance();
+            if (ws != null) {
+                ws.deleteAllData();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void flushCookies() {
         try {
             CookieManager cm = CookieManager.getInstance();
@@ -68,13 +88,47 @@ public final class OnyxWebViewHost {
         }
     }
 
+    public static void onHostPause() {
+        for (WebView wv : WEB_VIEWS.values()) {
+            try {
+                wv.onPause();
+            } catch (Throwable ignored) {
+            }
+        }
+        for (WebView popup : POPUPS) {
+            try {
+                popup.onPause();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void onHostResume() {
+        for (WebView wv : WEB_VIEWS.values()) {
+            try {
+                wv.onResume();
+            } catch (Throwable ignored) {
+            }
+        }
+        for (WebView popup : POPUPS) {
+            try {
+                popup.onResume();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static final class OnyxWebContainer extends FrameLayout {
+        private final WeakReference<Activity> hostRef;
+
         OnyxWebContainer(Activity activity) {
             super(activity);
+            this.hostRef = new WeakReference<Activity>(activity);
             setBackgroundColor(0xFF0A0C0F);
         }
 
         @Override
+        @SuppressWarnings("deprecation")
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (event != null
                 && event.getKeyCode() == KeyEvent.KEYCODE_BACK
@@ -93,6 +147,11 @@ public final class OnyxWebViewHost {
                     active.goBack();
                     return true;
                 }
+                Activity act = hostRef.get();
+                if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                    act.onBackPressed();
+                    return true;
+                }
             }
             return super.dispatchKeyEvent(event);
         }
@@ -108,15 +167,19 @@ public final class OnyxWebViewHost {
         }
         if (url != null) {
             String lower = url.toLowerCase();
-            if (lower.contains("web.telegram.org") || lower.contains("instagram.com")) {
-                return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+            // Microsoft Teams web blocks mobile Chrome UA with an app-download wall;
+            // keep desktop UA for Teams while serving mobile-friendly layouts for everything else.
+            if (lower.contains("teams.cloud.microsoft")
+                || lower.contains("teams.microsoft.com")
+                || lower.contains("teams.live.com")) {
+                return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + chrome
-                    + " Mobile Safari/537.36";
+                    + " Safari/537.36";
             }
         }
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
             + chrome
-            + " Safari/537.36";
+            + " Mobile Safari/537.36";
     }
 
     private static boolean isBlockedAppScheme(String lowerUrl) {
@@ -316,11 +379,19 @@ public final class OnyxWebViewHost {
         if (lower.startsWith("intent://")) {
             try {
                 Intent parsed = Intent.parseUri(u, Intent.URI_INTENT_SCHEME);
+                parsed.setComponent(null);
+                parsed.setSelector(null);
+                parsed.addCategory(Intent.CATEGORY_BROWSABLE);
+                parsed.setFlags(
+                    parsed.getFlags()
+                        & ~(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                );
                 String pkg = parsed.getPackage();
                 String dataStr = parsed.getDataString();
                 String dataLower = dataStr != null ? dataStr.toLowerCase() : "";
-                boolean blocked = isBlockedMessengerPackage(pkg) || isBlockedAppScheme(dataLower);
-                if (!blocked) {
+                boolean targetsSelf = activity != null && activity.getPackageName().equals(pkg);
+                boolean blocked = targetsSelf || isBlockedMessengerPackage(pkg) || isBlockedAppScheme(dataLower);
+                if (!blocked && request.hasGesture()) {
                     if (tryLaunchIntent(activity, parsed)) {
                         if (isPopup && (view.getUrl() == null || "about:blank".equals(view.getUrl()))) {
                             closePopup(view);
@@ -415,7 +486,41 @@ public final class OnyxWebViewHost {
                     return;
                 }
                 try {
-                    request.grant(request.getResources());
+                    Uri origin = request.getOrigin();
+                    String scheme = origin != null && origin.getScheme() != null
+                        ? origin.getScheme().toLowerCase()
+                        : "";
+                    String host = origin != null && origin.getHost() != null
+                        ? origin.getHost().toLowerCase()
+                        : "";
+                    String initUrl = INITIAL_URLS.get(accountId);
+                    String initHost = "";
+                    if (initUrl != null && initUrl.toLowerCase().startsWith("https://")) {
+                        Uri iu = Uri.parse(initUrl);
+                        if (iu != null && iu.getHost() != null) {
+                            initHost = iu.getHost().toLowerCase();
+                        }
+                    }
+                    boolean trusted = "https".equals(scheme)
+                        && !host.isEmpty()
+                        && (host.equals(initHost)
+                            || host.equals("teams.cloud.microsoft")
+                            || host.equals("teams.live.com")
+                            || host.endsWith(".teams.cloud.microsoft")
+                            || host.endsWith(".teams.microsoft.com")
+                            || host.equals("discord.com")
+                            || host.endsWith(".discord.com")
+                            || host.endsWith(".slack.com")
+                            || host.endsWith(".telegram.org")
+                            || host.endsWith(".messenger.com")
+                            || host.endsWith(".instagram.com")
+                            || host.equals("chat.google.com")
+                            || host.endsWith(".element.io"));
+                    if (trusted) {
+                        request.grant(request.getResources());
+                    } else {
+                        request.deny();
+                    }
                 } catch (Throwable ignored) {
                 }
             }
@@ -431,8 +536,8 @@ public final class OnyxWebViewHost {
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
             ws.setDatabaseEnabled(true);
-            ws.setAllowFileAccess(true);
-            ws.setAllowContentAccess(true);
+            ws.setAllowFileAccess(false);
+            ws.setAllowContentAccess(false);
             ws.setJavaScriptCanOpenWindowsAutomatically(true);
             ws.setSupportMultipleWindows(true);
             ws.setMediaPlaybackRequiresUserGesture(false);
@@ -442,7 +547,7 @@ public final class OnyxWebViewHost {
             ws.setBuiltInZoomControls(true);
             ws.setDisplayZoomControls(false);
             ws.setCacheMode(WebSettings.LOAD_DEFAULT);
-            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
             if (ua != null) {
                 ws.setUserAgentString(ua);
             }
@@ -792,6 +897,10 @@ public final class OnyxWebViewHost {
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 PAGE_HAD_ERROR.remove(view);
                 WEB_VIEWS.remove(accountId);
+                boolean wasActive = (activeAccountId == accountId);
+                if (wasActive) {
+                    activeAccountId = -1L;
+                }
                 try {
                     ViewGroup parent = (ViewGroup) view.getParent();
                     if (parent != null) {
@@ -799,6 +908,28 @@ public final class OnyxWebViewHost {
                     }
                     view.destroy();
                 } catch (Throwable ignored) {
+                }
+                if (wasActive
+                    && containerAttached
+                    && container != null
+                    && activity != null
+                    && !activity.isFinishing()
+                    && !activity.isDestroyed()) {
+                    try {
+                        String home = resolveHomeUrl(accountId, null);
+                        WebView fresh = createWebView(activity, accountId, home);
+                        WEB_VIEWS.put(accountId, fresh);
+                        container.addView(
+                            fresh,
+                            0,
+                            new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        );
+                        activeAccountId = accountId;
+                    } catch (Throwable ignored) {
+                    }
                 }
                 return true;
             }
@@ -860,10 +991,10 @@ public final class OnyxWebViewHost {
         }
 
         if (container != null && container.getContext() != activity) {
-            closeAllPopups();
-            container.removeAllViews();
-            container = null;
-            containerAttached = false;
+            Activity oldAct = (container.getContext() instanceof Activity)
+                ? (Activity) container.getContext()
+                : activity;
+            closeAll(oldAct);
         }
         if (container == null) {
             container = new OnyxWebContainer(activity);

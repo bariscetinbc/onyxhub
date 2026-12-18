@@ -16,6 +16,7 @@ public final class OnyxSoundHelper {
     private static final int SAMPLE_RATE = 22050;
     private static short[] sSendPcm;
     private static short[] sIncomingPcm;
+    private static volatile long sLastIncomingMs = 0L;
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
@@ -52,6 +53,11 @@ public final class OnyxSoundHelper {
         if (ctx == null) {
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now - sLastIncomingMs < 200L) {
+            return;
+        }
+        sLastIncomingMs = now;
         final Context appCtx = ctx.getApplicationContext();
         try {
             EXECUTOR.execute(new Runnable() {
@@ -144,6 +150,9 @@ public final class OnyxSoundHelper {
                     bytes,
                     AudioTrack.MODE_STATIC
                 );
+            }
+            if (track == null || track.getState() != AudioTrack.STATE_INITIALIZED) {
+                return;
             }
             track.write(pcm, 0, pcm.length);
             track.play();

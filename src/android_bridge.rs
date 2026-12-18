@@ -101,7 +101,12 @@ pub fn compute_android_target_ppp(m: AndroidDisplayMetrics, user_zoom: f32) -> f
     if short_surface >= 1000.0 {
         base_ppp = base_ppp.min(short_surface / 360.0);
     }
-    (base_ppp * user_zoom.clamp(0.50, 2.00)).clamp(0.75, 8.0)
+    let font_mul = if m.font_scale.is_finite() && m.font_scale > 0.25 {
+        m.font_scale.clamp(0.85, 1.30)
+    } else {
+        1.0
+    };
+    (base_ppp * font_mul * user_zoom.clamp(0.50, 2.00)).clamp(0.75, 8.0)
 }
 
 pub fn compute_android_window_scales(m: AndroidDisplayMetrics) -> (f32, f32) {
@@ -324,6 +329,9 @@ mod imp {
     static DESTROY_WAKER: OnceLock<Mutex<Option<winit::platform::android::activity::AndroidAppWaker>>> =
         OnceLock::new();
     static SOUND_HELPER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static FILE_PICKER_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<Option<PathBuf>>>>> =
+        OnceLock::new();
+    static MAIN_ACTIVITY_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
     static BATTERY_OPT_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
     static NOTIF_PERM_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
     static BG_RUNNING_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
@@ -368,6 +376,9 @@ mod imp {
 
     pub(crate) fn mark_activity_destroying() {
         ACTIVITY_DESTROYING.store(true, Ordering::Release);
+        if let Some(slot) = ANDROID_APP.get() {
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         if let Some(slot) = DESTROY_WAKER.get() {
             if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 w.wake();
@@ -439,6 +450,9 @@ mod imp {
     }
 
     fn get_android_app() -> Option<AndroidApp> {
+        if is_activity_destroying() {
+            return None;
+        }
         ANDROID_APP
             .get_or_init(|| RwLock::new(None))
             .read()
@@ -580,6 +594,7 @@ mod imp {
         const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
         const FALLBACK_FONTS: &[(&str, &str)] = &[
             ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
+            ("android_roboto_medium", "/system/fonts/Roboto-Medium.ttf"),
             (
                 "android_arabic",
                 "/system/fonts/NotoNaskhArabic-Regular.ttf",
@@ -621,15 +636,23 @@ mod imp {
                 (*name).to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
             );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push((*name).to_owned());
             if *name == "android_roboto" {
+                // Put native Android Roboto FIRST so Latin text renders in crisp Android
+                // typography instead of desktop Ubuntu-Light.
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, (*name).to_owned());
                 fonts
                     .families
                     .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push((*name).to_owned());
+            } else {
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
                     .or_default()
                     .push((*name).to_owned());
             }
@@ -862,6 +885,7 @@ mod imp {
                         jni_sig!("(I)V"),
                         &[JValue::Int(0x8000_0000_u32 as i32)],
                     );
+                    clear_if_exception(env);
                     // Clear FLAG_TRANSLUCENT_STATUS | FLAG_TRANSLUCENT_NAVIGATION | FLAG_FULLSCREEN
                     let _ = env.call_method(
                         &window,
@@ -871,18 +895,21 @@ mod imp {
                             (0x0400_0000 | 0x0800_0000 | 0x0000_0400) as i32,
                         )],
                     );
+                    clear_if_exception(env);
                     let _ = env.call_method(
                         &window,
                         jni_str!("setStatusBarColor"),
                         jni_sig!("(I)V"),
                         &[JValue::Int(0)],
                     );
+                    clear_if_exception(env);
                     let _ = env.call_method(
                         &window,
                         jni_str!("setNavigationBarColor"),
                         jni_sig!("(I)V"),
                         &[JValue::Int(0)],
                     );
+                    clear_if_exception(env);
                     if AndroidApp::sdk_version() >= 30 {
                         let _ = env.call_method(
                             &window,
@@ -890,6 +917,7 @@ mod imp {
                             jni_sig!("(Z)V"),
                             &[JValue::Bool(false)],
                         );
+                        clear_if_exception(env);
                         if let Ok(ctrl_val) = env.call_method(
                             &window,
                             jni_str!("getInsetsController"),
@@ -905,9 +933,11 @@ mod imp {
                                         jni_sig!("(II)V"),
                                         &[JValue::Int(0), JValue::Int(0x08 | 0x10)],
                                     );
+                                    clear_if_exception(env);
                                 }
                             }
                         }
+                        clear_if_exception(env);
                     } else if let Ok(decor_val) = env.call_method(
                         &window,
                         jni_str!("getDecorView"),
@@ -923,6 +953,7 @@ mod imp {
                                     jni_sig!("(I)V"),
                                     &[JValue::Int(0x0100 | 0x0200 | 0x0400)],
                                 );
+                                clear_if_exception(env);
                             }
                         }
                     }
@@ -1477,6 +1508,10 @@ mod imp {
                 })();
                 if res.is_err() {
                     clear_if_exception(env);
+                    NATIVE_COMPOSER_VISIBLE.store(false, Ordering::Relaxed);
+                    *native_composer_last_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                 }
             });
         } else {
@@ -1509,6 +1544,10 @@ mod imp {
                 })();
                 if res.is_err() {
                     clear_if_exception(env);
+                    NATIVE_COMPOSER_VISIBLE.store(false, Ordering::Relaxed);
+                    *native_composer_last_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                 }
             });
         }
@@ -1747,14 +1786,17 @@ mod imp {
                                         metrics.density = d;
                                     }
                                 }
+                                clear_if_exception(env);
                                 let dm_w = env
                                     .get_field(&dm, jni_str!("widthPixels"), jni_sig!("I"))
                                     .and_then(|v| v.i())
                                     .unwrap_or(0);
+                                clear_if_exception(env);
                                 let dm_h = env
                                     .get_field(&dm, jni_str!("heightPixels"), jni_sig!("I"))
                                     .and_then(|v| v.i())
                                     .unwrap_or(0);
+                                clear_if_exception(env);
                                 if dm_w > 0 && dm_h > 0 {
                                     metrics.window_w_px = dm_w as f32;
                                     metrics.window_h_px = dm_h as f32;
@@ -1809,6 +1851,7 @@ mod imp {
                                             )
                                             .and_then(|v| v.i())
                                             .unwrap_or(0);
+                                        clear_if_exception(env);
                                         let dh = env
                                             .call_method(
                                                 &decor,
@@ -1818,6 +1861,7 @@ mod imp {
                                             )
                                             .and_then(|v| v.i())
                                             .unwrap_or(0);
+                                        clear_if_exception(env);
                                         if dw > 0 && dh > 0 {
                                             metrics.window_w_px = dw as f32;
                                             metrics.window_h_px = dh as f32;
@@ -1985,11 +2029,17 @@ mod imp {
     fn run_on_activity_main_thread(
         f: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) + Send + 'static,
     ) -> bool {
+        if is_activity_destroying() {
+            return false;
+        }
         let Some(app) = get_android_app() else {
             return false;
         };
         let app_clone = app.clone();
         app.run_on_java_main_thread(Box::new(move || {
+            if is_activity_destroying() {
+                return;
+            }
             let vm_ptr = app_clone.vm_as_ptr() as *mut jni::sys::JavaVM;
             let act_ptr = app_clone.activity_as_ptr() as jni::sys::jobject;
             if vm_ptr.is_null() || act_ptr.is_null() {
@@ -1997,6 +2047,9 @@ mod imp {
             }
             let vm = unsafe { JavaVM::from_raw(vm_ptr) };
             let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                if is_activity_destroying() {
+                    return Ok(());
+                }
                 let activity = unsafe { JObject::from_raw(env, act_ptr) };
                 f(env, &activity);
                 clear_if_exception(env);
@@ -2430,6 +2483,10 @@ mod imp {
             })();
             if res.is_err() {
                 clear_if_exception(env);
+                WEBVIEW_VISIBLE.store(false, Ordering::Relaxed);
+                *webview_last_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
         });
     }
@@ -2522,6 +2579,108 @@ mod imp {
         });
     }
 
+    pub fn android_webview_clear_data() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &WEBVIEW_HOST_CLS,
+                "org.obsidianchat.app.OnyxWebViewHost",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("clearSessionData"),
+                    jni_sig!("()V"),
+                    &[],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn android_pick_file(tx: std::sync::mpsc::Sender<Option<PathBuf>>) {
+        let slot = FILE_PICKER_TX.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let posted = run_on_activity_main_thread(|env, activity| {
+            let ok = (|| -> jni::errors::Result<()> {
+                let Some(cls) = load_app_class(
+                    env,
+                    activity,
+                    &MAIN_ACTIVITY_CLS,
+                    "org.obsidianchat.app.OnyxMainActivity",
+                )?
+                else {
+                    return Ok(());
+                };
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("openFilePicker"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                )?;
+                Ok(())
+            })()
+            .is_ok();
+            clear_if_exception(env);
+            if !ok {
+                on_file_picked(String::new());
+            }
+        });
+        if !posted {
+            on_file_picked(String::new());
+        }
+    }
+
+    pub(crate) fn on_file_picked(path: String) {
+        if let Some(slot) = FILE_PICKER_TX.get() {
+            if let Some(tx) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let picked = (!path.trim().is_empty()).then(|| PathBuf::from(path));
+                let _ = tx.send(picked);
+            }
+        }
+        if let Some(ctx) = get_egui_ctx() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn android_haptic(kind: i32) {
+        let _ = run_on_activity_main_thread(move |env, activity| {
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &MAIN_ACTIVITY_CLS,
+                "org.obsidianchat.app.OnyxMainActivity",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("performHaptic"),
+                    jni_sig!("(Landroid/app/Activity;I)V"),
+                    &[JValue::Object(activity), JValue::Int(kind)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn android_set_system_bars_light(light: bool) {
+        let _ = run_on_activity_main_thread(move |env, activity| {
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &MAIN_ACTIVITY_CLS,
+                "org.obsidianchat.app.OnyxMainActivity",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("setSystemBarsLight"),
+                    jni_sig!("(Landroid/app/Activity;Z)V"),
+                    &[JValue::Object(activity), JValue::Bool(light)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
     // ---------- Native Android Audio Playback, Mic Recording & Push Notifications ----------
 
     fn release_media_player_locked(
@@ -2555,6 +2714,50 @@ mod imp {
                     env.new_object(jni_str!("android/media/MediaPlayer"), jni_sig!("()V"), &[])?;
                 let setup = (|| -> jni::errors::Result<()> {
                     let j_path = env.new_string(path)?;
+                    // Configure MediaPlayer audio attributes (USAGE_MEDIA=1, CONTENT_TYPE_SPEECH=1)
+                    // so voice notes route cleanly through media volume on Android 10–16.
+                    if AndroidApp::sdk_version() >= 21 {
+                        if let Ok(ab) = env.new_object(
+                            jni_str!("android/media/AudioAttributes$Builder"),
+                            jni_sig!("()V"),
+                            &[],
+                        ) {
+                            let _ = env.call_method(
+                                &ab,
+                                jni_str!("setUsage"),
+                                jni_sig!("(I)Landroid/media/AudioAttributes$Builder;"),
+                                &[JValue::Int(1)],
+                            );
+                            clear_if_exception(env);
+                            let _ = env.call_method(
+                                &ab,
+                                jni_str!("setContentType"),
+                                jni_sig!("(I)Landroid/media/AudioAttributes$Builder;"),
+                                &[JValue::Int(1)],
+                            );
+                            clear_if_exception(env);
+                            if let Ok(attrs_val) = env.call_method(
+                                &ab,
+                                jni_str!("build"),
+                                jni_sig!("()Landroid/media/AudioAttributes;"),
+                                &[],
+                            ) {
+                                if let Ok(attrs) = attrs_val.l() {
+                                    if !attrs.is_null() {
+                                        let _ = env.call_method(
+                                            &mp,
+                                            jni_str!("setAudioAttributes"),
+                                            jni_sig!("(Landroid/media/AudioAttributes;)V"),
+                                            &[JValue::Object(&attrs)],
+                                        );
+                                        clear_if_exception(env);
+                                    }
+                                }
+                            }
+                            clear_if_exception(env);
+                        }
+                        clear_if_exception(env);
+                    }
                     env.call_method(
                         &mp,
                         jni_str!("setDataSource"),
@@ -2572,6 +2775,7 @@ mod imp {
                         );
                         clear_if_exception(env);
                     }
+                    let mut started_by_params = false;
                     if AndroidApp::sdk_version() >= 23 && (speed - 1.0).abs() > 0.01 {
                         if let Ok(params_val) = env.call_method(
                             &mp,
@@ -2581,24 +2785,41 @@ mod imp {
                         ) {
                             if let Ok(params) = params_val.l() {
                                 if !params.is_null() {
-                                    let _ = env.call_method(
-                                        &params,
-                                        jni_str!("setSpeed"),
-                                        jni_sig!("(F)Landroid/media/PlaybackParams;"),
-                                        &[JValue::Float(speed.clamp(0.5, 2.5))],
-                                    );
-                                    let _ = env.call_method(
-                                        &mp,
-                                        jni_str!("setPlaybackParams"),
-                                        jni_sig!("(Landroid/media/PlaybackParams;)V"),
-                                        &[JValue::Object(&params)],
-                                    );
+                                    let speed_ok = env
+                                        .call_method(
+                                            &params,
+                                            jni_str!("setSpeed"),
+                                            jni_sig!("(F)Landroid/media/PlaybackParams;"),
+                                            &[JValue::Float(speed.clamp(0.5, 2.5))],
+                                        )
+                                        .is_ok();
+                                    clear_if_exception(env);
+                                    if speed_ok {
+                                        let _ = env.call_method(
+                                            &mp,
+                                            jni_str!("setPlaybackParams"),
+                                            jni_sig!("(Landroid/media/PlaybackParams;)V"),
+                                            &[JValue::Object(&params)],
+                                        );
+                                        clear_if_exception(env);
+                                        if let Ok(playing_v) = env.call_method(
+                                            &mp,
+                                            jni_str!("isPlaying"),
+                                            jni_sig!("()Z"),
+                                            &[],
+                                        ) {
+                                            started_by_params = playing_v.z().unwrap_or(false);
+                                        }
+                                        clear_if_exception(env);
+                                    }
                                 }
                             }
                         }
                         clear_if_exception(env);
                     }
-                    env.call_method(&mp, jni_str!("start"), jni_sig!("()V"), &[])?;
+                    if !started_by_params {
+                        env.call_method(&mp, jni_str!("start"), jni_sig!("()V"), &[])?;
+                    }
                     Ok(())
                 })();
                 if let Err(e) = setup {
@@ -2785,12 +3006,14 @@ mod imp {
                         jni_sig!("(I)V"),
                         &[JValue::Int(16000)],
                     );
+                    clear_if_exception(env);
                     let _ = env.call_method(
                         &mr,
                         jni_str!("setAudioEncodingBitRate"),
                         jni_sig!("(I)V"),
                         &[JValue::Int(32000)],
                     );
+                    clear_if_exception(env);
                     let j_out = env.new_string(out_path)?;
                     env.call_method(
                         &mr,
@@ -2903,6 +3126,7 @@ mod imp {
         let body = body.to_owned();
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let _ = (|| -> jni::errors::Result<()> {
+                ensure_app_context_and_bg_class(env);
                 if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
                     let j_jid = env.new_string(&chat_jid)?;
                     let j_title = env.new_string(&title)?;
@@ -3651,6 +3875,12 @@ mod imp {
     pub fn android_webview_sync(_desired: Option<(u64, String, i32, i32, i32, i32)>) {}
     pub fn android_webview_nav(_account_id: u64, _action: AndroidWebNav) {}
     pub fn android_webview_close_all() {}
+    pub fn android_webview_clear_data() {}
+    pub fn android_pick_file(tx: std::sync::mpsc::Sender<Option<PathBuf>>) {
+        let _ = tx.send(None);
+    }
+    pub fn android_haptic(_kind: i32) {}
+    pub fn android_set_system_bars_light(_light: bool) {}
     pub fn sync_native_composer(
         _desired: Option<super::NativeComposerSpec>,
         _hide_keyboard_on_hide: bool,
@@ -3832,26 +4062,47 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnConfig
 }
 
 #[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxMainActivity_nativeOnFilePicked<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    path: jni::objects::JString<'local>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let path_str = if path.is_null() {
+            String::new()
+        } else {
+            path.try_to_string(env).unwrap_or_default()
+        };
+        imp::on_file_picked(path_str);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
 pub use imp::{init, is_activity_destroying, set_activity_waker};
 pub use imp::{
     android_audio_is_playing, android_audio_play, android_audio_stop, android_background_is_running,
     android_biometric_available, android_cancel_biometric_unlock, android_display_metrics,
-    android_has_notification_permission, android_install_apk,
+    android_haptic, android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message,
-    android_open_app_battery_settings, android_open_local_file, android_play_incoming_sound,
-    android_play_send_sound, android_record_cancel, android_record_start, android_record_stop,
-    android_request_biometric_unlock, android_request_ignore_battery_optimizations,
-    android_request_notification_permission, android_target_pixels_per_point, android_updates_dir,
-    android_webview_close_all, android_webview_is_running, android_webview_nav,
-    android_webview_sync, android_window_scale_y, copy_and_open_whatsapp, copy_to_clipboard,
-    drain_android_notif_actions, drain_ime_events, egui_rect_to_android_window_px,
-    ensure_keyboard_visible, install_android_system_fonts, is_insets_refresh_active,
-    is_native_composer_window_focused, move_task_to_back, open_url, poll_android_incoming_share,
-    read_from_clipboard, register_egui_ctx, render_emoji_rgba, safe_insets_dp,
-    set_android_background_enabled, start_pairing_keepalive, stop_pairing_keepalive,
-    sync_ime_selection, sync_ime_text, sync_native_composer, sync_soft_keyboard,
-    sync_soft_keyboard_focus, take_android_biometric_unlocked, take_ime_post_selection,
-    take_ime_pre_selection, take_native_composer_event, take_native_composer_send,
+    android_open_app_battery_settings, android_open_local_file, android_pick_file,
+    android_play_incoming_sound, android_play_send_sound, android_record_cancel,
+    android_record_start, android_record_stop, android_request_biometric_unlock,
+    android_request_ignore_battery_optimizations, android_request_notification_permission,
+    android_set_system_bars_light, android_target_pixels_per_point, android_updates_dir,
+    android_webview_clear_data, android_webview_close_all, android_webview_is_running,
+    android_webview_nav, android_webview_sync, android_window_scale_y, copy_and_open_whatsapp,
+    copy_to_clipboard, drain_android_notif_actions, drain_ime_events,
+    egui_rect_to_android_window_px, ensure_keyboard_visible, install_android_system_fonts,
+    is_insets_refresh_active, is_native_composer_window_focused, move_task_to_back, open_url,
+    poll_android_incoming_share, read_from_clipboard, register_egui_ctx, render_emoji_rgba,
+    safe_insets_dp, set_android_background_enabled, start_pairing_keepalive,
+    stop_pairing_keepalive, sync_ime_selection, sync_ime_text, sync_native_composer,
+    sync_soft_keyboard, sync_soft_keyboard_focus, take_android_biometric_unlocked,
+    take_ime_post_selection, take_ime_pre_selection, take_native_composer_event,
+    take_native_composer_send,
 };
 
 #[cfg(test)]

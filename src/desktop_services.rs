@@ -328,7 +328,7 @@ fn run_linux_dbus_notify_loop(
                     let mut hints: HashMap<&str, Variant<Box<dyn RefArg>>> = HashMap::new();
                     hints.insert(
                         "desktop-entry",
-                        Variant(Box::new("obsidian-chat".to_owned())),
+                        Variant(Box::new(LINUX_APP_ID.to_owned())),
                     );
                     hints.insert("category", Variant(Box::new("im.received".to_owned())));
                     if req.reply_target.is_some() {
@@ -355,8 +355,10 @@ fn run_linux_dbus_notify_loop(
                         Ok((nid,)) => {
                             if let Some(target) = req.reply_target {
                                 if let Ok(mut map) = targets.lock() {
-                                    if map.len() > 64 {
-                                        map.clear();
+                                    if map.len() >= 64 {
+                                        if let Some(&oldest_key) = map.keys().min() {
+                                            map.remove(&oldest_key);
+                                        }
                                     }
                                     map.insert(nid, target);
                                 }
@@ -385,7 +387,7 @@ fn run_linux_dbus_notify_loop(
 pub fn send_os_notification(title: String, body: String) {
     #[cfg(target_os = "android")]
     {
-        let _ = (title, body);
+        crate::android_bridge::android_notify_chat_message(0, 0, "", &title, &body);
         return;
     }
     #[cfg(not(target_os = "android"))]
@@ -457,6 +459,7 @@ pub fn play_notification_tone(tone: crate::model::NotificationTone) {
     #[cfg(target_os = "android")]
     {
         let _ = tone;
+        crate::android_bridge::android_play_incoming_sound();
         return;
     }
     #[cfg(not(target_os = "android"))]
@@ -814,6 +817,7 @@ impl AudioPlayer {
                     ffplay_args.push("-af".into());
                     ffplay_args.push(format!("atempo={speed:.2}"));
                 }
+                ffplay_args.push("-i".into());
                 ffplay_args.push(path_str.clone());
 
                 let mut mpv_args: Vec<String> = vec!["--no-video".into(), "--really-quiet".into()];
@@ -823,13 +827,14 @@ impl AudioPlayer {
                 if (speed - 1.0).abs() > 0.01 {
                     mpv_args.push(format!("--speed={speed:.2}"));
                 }
+                mpv_args.push("--".into());
                 mpv_args.push(path_str.clone());
 
                 let attempts: &[(&str, Vec<String>)] = &[
                     ("ffplay", ffplay_args),
                     ("mpv", mpv_args),
-                    ("paplay", vec![path_str.clone()]),
-                    ("pw-play", vec![path_str]),
+                    ("paplay", vec!["--".into(), path_str.clone()]),
+                    ("pw-play", vec!["--".into(), path_str]),
                 ];
                 for (bin, args) in attempts {
                     let mut cmd = std::process::Command::new(bin);
@@ -846,34 +851,110 @@ impl AudioPlayer {
             }
             #[cfg(target_os = "macos")]
             {
-                let mut args: Vec<String> = Vec::new();
-                if (speed - 1.0).abs() > 0.01 {
-                    args.push("-r".into());
-                    args.push(format!("{speed:.2}"));
+                let mut ffplay_args: Vec<String> = vec![
+                    "-nodisp".into(),
+                    "-autoexit".into(),
+                    "-loglevel".into(),
+                    "quiet".into(),
+                ];
+                if start_secs > 0.05 {
+                    ffplay_args.push("-ss".into());
+                    ffplay_args.push(format!("{start_secs:.2}"));
                 }
-                args.push(path_str);
-                if let Ok(child) = std::process::Command::new("afplay")
-                    .args(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    self.child = Some(child);
-                    return true;
+                if (speed - 1.0).abs() > 0.01 {
+                    ffplay_args.push("-af".into());
+                    ffplay_args.push(format!("atempo={speed:.2}"));
+                }
+                ffplay_args.push("-i".into());
+                ffplay_args.push(path_str.clone());
+
+                let mut mpv_args: Vec<String> = vec!["--no-video".into(), "--really-quiet".into()];
+                if start_secs > 0.05 {
+                    mpv_args.push(format!("--start={start_secs:.2}"));
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    mpv_args.push(format!("--speed={speed:.2}"));
+                }
+                mpv_args.push("--".into());
+                mpv_args.push(path_str.clone());
+
+                let mut af_args: Vec<String> = Vec::new();
+                if (speed - 1.0).abs() > 0.01 {
+                    af_args.push("-r".into());
+                    af_args.push(format!("{speed:.2}"));
+                }
+                af_args.push("--".into());
+                af_args.push(path_str);
+
+                for (bin, args) in [("ffplay", ffplay_args), ("mpv", mpv_args), ("afplay", af_args)] {
+                    if let Ok(child) = std::process::Command::new(bin)
+                        .args(&args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        self.child = Some(child);
+                        return true;
+                    }
                 }
                 false
             }
             #[cfg(target_os = "windows")]
             {
+                let mut ffplay_args: Vec<String> = vec![
+                    "-nodisp".into(),
+                    "-autoexit".into(),
+                    "-loglevel".into(),
+                    "quiet".into(),
+                ];
+                if start_secs > 0.05 {
+                    ffplay_args.push("-ss".into());
+                    ffplay_args.push(format!("{start_secs:.2}"));
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    ffplay_args.push("-af".into());
+                    ffplay_args.push(format!("atempo={speed:.2}"));
+                }
+                ffplay_args.push("-i".into());
+                ffplay_args.push(path_str.clone());
+
+                let mut mpv_args: Vec<String> = vec!["--no-video".into(), "--really-quiet".into()];
+                if start_secs > 0.05 {
+                    mpv_args.push(format!("--start={start_secs:.2}"));
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    mpv_args.push(format!("--speed={speed:.2}"));
+                }
+                mpv_args.push("--".into());
+                mpv_args.push(path_str.clone());
+
+                for (bin, args) in [("ffplay", ffplay_args), ("mpv", mpv_args)] {
+                    if let Ok(child) = std::process::Command::new(bin)
+                        .args(&args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        self.child = Some(child);
+                        return true;
+                    }
+                }
                 let ps = format!(
                     "Add-Type -AssemblyName presentationCore; \
                      $p = New-Object System.Windows.Media.MediaPlayer; \
                      $p.Open([uri]$env:OBS_AUDIO_PATH); \
+                     for ($i=0; $i -lt 40 -and -not $p.NaturalDuration.HasTimeSpan; $i++) {{ Start-Sleep -Milliseconds 100 }}; \
                      $p.SpeedRatio = {speed:.2}; \
                      $p.Position = [TimeSpan]::FromSeconds({start_secs:.2}); \
                      $p.Play(); \
-                     Start-Sleep -Seconds 30"
+                     if ($p.NaturalDuration.HasTimeSpan) {{ \
+                       $dur = $p.NaturalDuration.TimeSpan.TotalSeconds; \
+                       $rem = [Math]::Max(0.2, ($dur - {start_secs:.2}) / {speed:.2} + 0.35); \
+                       Start-Sleep -Milliseconds ([int]($rem * 1000)) \
+                     }} else {{ Start-Sleep -Seconds 15 }}; \
+                     $p.Close()"
                 );
                 if let Ok(child) = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
@@ -1059,6 +1140,43 @@ impl VoiceRecorder {
                 ],
             )];
             #[cfg(target_os = "windows")]
+            let dshow_device: String = {
+                let mut found = None;
+                if let Ok(out) = std::process::Command::new("ffmpeg")
+                    .args(["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .output()
+                {
+                    let log = String::from_utf8_lossy(&out.stderr);
+                    let mut in_audio = false;
+                    for line in log.lines() {
+                        if line.contains("(audio)") {
+                            if let Some(first_q) = line.find('"') {
+                                if let Some(rest) = line.get(first_q + 1..) {
+                                    if let Some(end_q) = rest.find('"') {
+                                        found = Some(format!("audio={}", &rest[..end_q]));
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if line.contains("DirectShow audio devices") {
+                            in_audio = true;
+                        } else if in_audio {
+                            if let Some(first_q) = line.find('"') {
+                                if let Some(rest) = line.get(first_q + 1..) {
+                                    if let Some(end_q) = rest.find('"') {
+                                        found = Some(format!("audio={}", &rest[..end_q]));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                found.unwrap_or_else(|| "audio=default".to_owned())
+            };
+            #[cfg(target_os = "windows")]
             let attempts: &[(&str, Vec<String>)] = &[(
                 "ffmpeg",
                 vec![
@@ -1068,7 +1186,7 @@ impl VoiceRecorder {
                     "-f".into(),
                     "dshow".into(),
                     "-i".into(),
-                    "audio=default".into(),
+                    dshow_device,
                     "-ac".into(),
                     "1".into(),
                     "-ar".into(),
@@ -1188,7 +1306,7 @@ pub fn pick_file_async() -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     #[cfg(target_os = "android")]
     {
-        let _ = tx.send(None);
+        crate::android_bridge::android_pick_file(tx);
         return rx;
     }
     #[cfg(not(target_os = "android"))]
@@ -1265,7 +1383,7 @@ fn run_native_file_picker() -> Option<PathBuf> {
                   $f.Title = 'Attach photo or file'; \
                   if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }";
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps])
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps])
             .output()
             .ok()?;
         if out.status.success() {
@@ -1315,8 +1433,47 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+/// Returns true if a file extension represents an executable/script that should never be
+/// auto-executed when opened from an untrusted chat attachment.
+pub fn is_dangerous_executable_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "msi"
+            | "ps1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "lnk"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "desktop"
+            | "command"
+            | "app"
+            | "jar"
+            | "apk"
+            | "appimage"
+    )
+}
+
 /// Opens a local file or folder in the operating system's default viewer.
+/// Refuses to launch dangerous executable/script attachments directly.
 pub fn open_local_file(path: &Path) {
+    if path.is_file() && is_dangerous_executable_path(path) {
+        return;
+    }
     #[cfg(target_os = "android")]
     {
         let (mime, _) = classify_file(path);
@@ -1327,14 +1484,14 @@ pub fn open_local_file(path: &Path) {
         let p = path.to_string_lossy().to_string();
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open")
-            .arg(&p)
+            .args(["--", &p])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open")
-            .arg(&p)
+            .args(["--", &p])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1364,8 +1521,14 @@ pub fn classify_file(path: &Path) -> (String, bool) {
         "pdf" => ("application/pdf".to_owned(), false),
         "txt" | "md" | "log" => ("text/plain".to_owned(), false),
         "zip" => ("application/zip".to_owned(), false),
-        "mp4" => ("video/mp4".to_owned(), false),
+        "mp4" | "m4v" => ("video/mp4".to_owned(), false),
+        "webm" => ("video/webm".to_owned(), false),
+        "mkv" => ("video/x-matroska".to_owned(), false),
+        "mov" => ("video/quicktime".to_owned(), false),
+        "3gp" => ("video/3gpp".to_owned(), false),
         "mp3" => ("audio/mpeg".to_owned(), false),
+        "m4a" | "aac" => ("audio/mp4".to_owned(), false),
+        "wav" => ("audio/wav".to_owned(), false),
         "ogg" | "opus" => ("audio/ogg".to_owned(), false),
         "doc" | "docx" => (
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_owned(),
@@ -1520,8 +1683,8 @@ pub fn download_release_asset_async(
         .name("onyxhub-update-dl".to_owned())
         .spawn(move || {
             let res = (|| -> Result<PathBuf, String> {
-                if !url.starts_with("https://") {
-                    return Err("Refusing non-HTTPS update URL.".to_owned());
+                if !url.starts_with("https://github.com/bariscetinbc/onyxhub/releases/download/") {
+                    return Err("Refusing untrusted update URL.".to_owned());
                 }
                 if let Some(parent) = dest_path.parent() {
                     std::fs::create_dir_all(parent)
@@ -1533,6 +1696,28 @@ pub fn download_release_asset_async(
                     .timeout_global(Some(std::time::Duration::from_secs(120)))
                     .build();
                 let agent: ureq::Agent = config.into();
+                // Fetch optional SHA256SUMS.txt published alongside the release to verify integrity.
+                let expected_sha256: Option<String> = url.rsplit_once('/').and_then(|(base, asset_name)| {
+                    let sums_url = format!("{base}/SHA256SUMS.txt");
+                    let mut sums_resp = agent
+                        .get(&sums_url)
+                        .header("User-Agent", "OnyxHub-Updater")
+                        .call()
+                        .ok()?;
+                    let text = sums_resp.body_mut().read_to_string().ok()?;
+                    for line in text.lines() {
+                        let mut parts = line.split_whitespace();
+                        let hash = parts.next()?.trim();
+                        let fname = parts.next()?.trim().trim_start_matches('*');
+                        if fname == asset_name
+                            && hash.len() == 64
+                            && hash.chars().all(|c| c.is_ascii_hexdigit())
+                        {
+                            return Some(hash.to_ascii_lowercase());
+                        }
+                    }
+                    None
+                });
                 let mut resp = agent
                     .get(&url)
                     .header("User-Agent", "OnyxHub-Updater")
@@ -1546,6 +1731,7 @@ pub fn download_release_asset_async(
                     let mut out = std::fs::File::create(&part_path)
                         .map_err(|e| format!("Could not create temp update file: {e}"))?;
                     let mut reader = resp.body_mut().as_reader().take(MAX_BYTES + 1);
+                    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
                     let mut buf = [0u8; 32768];
                     let mut total = 0usize;
                     loop {
@@ -1559,11 +1745,26 @@ pub fn download_release_asset_async(
                         if total > MAX_BYTES as usize {
                             return Err("Downloaded update exceeded 150 MB size limit.".to_owned());
                         }
+                        hasher.update(&buf[..n]);
                         out.write_all(&buf[..n])
                             .map_err(|e| format!("Write error saving update: {e}"))?;
                     }
                     if total < 1024 {
                         return Err("Downloaded update file was unexpectedly empty.".to_owned());
+                    }
+                    if let Some(expected) = expected_sha256 {
+                        let digest = hasher.finish();
+                        let mut actual = String::with_capacity(64);
+                        for b in digest.as_ref() {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut actual, "{b:02x}");
+                        }
+                        if actual != expected {
+                            return Err(
+                                "Update integrity check failed (SHA-256 checksum mismatch)."
+                                    .to_owned(),
+                            );
+                        }
                     }
                     let _ = out.sync_all();
                     Ok(())
@@ -1966,7 +2167,10 @@ pub fn is_safe_public_url(url: &str) -> bool {
     } else {
         return false;
     };
-    let authority = after_scheme.split('/').next().unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
@@ -2020,7 +2224,7 @@ pub fn is_safe_public_url(url: &str) -> bool {
         }
         return saw_any;
     }
-    true
+    false
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2312,13 +2516,16 @@ pub fn fetch_tenor_media_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, Str
         .map_err(|e| format!("GIF download failed: {e}"))?;
     use std::io::Read;
     let mut buf = Vec::new();
-    let _ = resp
-        .body_mut()
+    resp.body_mut()
         .as_reader()
-        .take(max_bytes)
-        .read_to_end(&mut buf);
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("GIF download read error: {e}"))?;
     if buf.is_empty() {
         return Err("GIF download returned empty data".to_owned());
+    }
+    if (buf.len() as u64) > max_bytes {
+        return Err("GIF exceeded size limit".to_owned());
     }
     Ok(buf)
 }
@@ -2330,9 +2537,9 @@ pub fn search_gifs_async(query: String) -> mpsc::Receiver<Result<Vec<GifSearchIt
         .name("obsidian-gif-search".to_owned())
         .spawn(move || {
             let slug: String = query
-                .split(|c: char| !c.is_ascii_alphanumeric())
+                .split_whitespace()
                 .filter(|w| !w.is_empty())
-                .map(|w| w.to_ascii_lowercase())
+                .map(percent_encode_utf8)
                 .collect::<Vec<_>>()
                 .join("-");
             let url = if slug.is_empty() {
@@ -2371,15 +2578,21 @@ pub fn search_gifs_async(query: String) -> mpsc::Receiver<Result<Vec<GifSearchIt
 }
 
 pub const ENCRYPTED_BACKUP_MAGIC: &[u8; 16] = b"OBSIDIAN_ENC_V1\0";
-const PBKDF2_ITERATIONS: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(99_999);
+pub const ENCRYPTED_BACKUP_MAGIC_V2: &[u8; 16] = b"OBSIDIAN_ENC_V2\0";
+const PBKDF2_ITERATIONS_V1: std::num::NonZeroU32 =
+    std::num::NonZeroU32::MIN.saturating_add(99_999);
+const PBKDF2_ITERATIONS_V2: std::num::NonZeroU32 =
+    std::num::NonZeroU32::MIN.saturating_add(599_999);
 
 pub fn is_encrypted_backup(bytes: &[u8]) -> bool {
-    bytes.len() >= 16 && &bytes[..16] == ENCRYPTED_BACKUP_MAGIC
+    bytes.len() >= 16
+        && (&bytes[..16] == ENCRYPTED_BACKUP_MAGIC || &bytes[..16] == ENCRYPTED_BACKUP_MAGIC_V2)
 }
 
 pub fn encrypt_backup_bytes(plaintext: &[u8], password: &str) -> Result<Vec<u8>, String> {
     use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     use ring::rand::{SecureRandom, SystemRandom};
+    let password = password.trim();
     if password.is_empty() {
         return Err("Enter a non-empty backup password.".to_owned());
     }
@@ -2394,7 +2607,7 @@ pub fn encrypt_backup_bytes(plaintext: &[u8], password: &str) -> Result<Vec<u8>,
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        PBKDF2_ITERATIONS,
+        PBKDF2_ITERATIONS_V2,
         &salt,
         password.as_bytes(),
         &mut key,
@@ -2407,13 +2620,13 @@ pub fn encrypt_backup_bytes(plaintext: &[u8], password: &str) -> Result<Vec<u8>,
     aead_key
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(ENCRYPTED_BACKUP_MAGIC.as_slice()),
+            Aad::from(ENCRYPTED_BACKUP_MAGIC_V2.as_slice()),
             &mut in_out,
         )
         .map_err(|_| "Could not encrypt backup.".to_owned())?;
 
     let mut out = Vec::with_capacity(16 + 16 + 12 + in_out.len());
-    out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
+    out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC_V2);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&in_out);
@@ -2425,9 +2638,15 @@ pub fn decrypt_backup_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, Stri
     if !is_encrypted_backup(blob) || blob.len() < 16 + 16 + 12 + 16 {
         return Err("Invalid encrypted backup header.".to_owned());
     }
+    let password = password.trim();
     if password.is_empty() {
         return Err("Enter your backup password.".to_owned());
     }
+    let (magic, iterations) = if &blob[..16] == ENCRYPTED_BACKUP_MAGIC_V2 {
+        (ENCRYPTED_BACKUP_MAGIC_V2.as_slice(), PBKDF2_ITERATIONS_V2)
+    } else {
+        (ENCRYPTED_BACKUP_MAGIC.as_slice(), PBKDF2_ITERATIONS_V1)
+    };
     let salt = &blob[16..32];
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes.copy_from_slice(&blob[32..44]);
@@ -2436,7 +2655,7 @@ pub fn decrypt_backup_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, Stri
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        PBKDF2_ITERATIONS,
+        iterations,
         salt,
         password.as_bytes(),
         &mut key,
@@ -2447,7 +2666,7 @@ pub fn decrypt_backup_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, Stri
     let plain_len = aead_key
         .open_in_place(
             Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(ENCRYPTED_BACKUP_MAGIC.as_slice()),
+            Aad::from(magic),
             &mut buf,
         )
         .map_err(|_| "Wrong password or corrupted backup file.".to_owned())?
@@ -2538,6 +2757,7 @@ pub fn translate_text_async(
                 lang
             );
             let config = ureq::Agent::config_builder()
+                .https_only(true)
                 .timeout_global(Some(std::time::Duration::from_secs(8)))
                 .build();
             let agent: ureq::Agent = config.into();
@@ -2622,14 +2842,21 @@ pub fn transcribe_voice_async(
             }
             let endpoint = api_url.trim().to_owned();
             if endpoint.is_empty() {
-                let _ = tx.send(Err(
-                    "Install local whisper-cli or set a Whisper API URL in Settings → Privacy & Downloads."
-                        .to_owned(),
-                ));
+                let msg = if cfg!(target_os = "android") {
+                    "Set an HTTPS Whisper API URL in Settings → Privacy & Downloads to transcribe voice notes."
+                } else {
+                    "Install local whisper-cli or set an HTTPS Whisper API URL in Settings → Privacy & Downloads."
+                };
+                let _ = tx.send(Err(msg.to_owned()));
                 return;
             }
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                let _ = tx.send(Err("Invalid Whisper API URL.".to_owned()));
+            let is_local_http = endpoint.starts_with("http://127.0.0.1")
+                || endpoint.starts_with("http://localhost")
+                || endpoint.starts_with("http://[::1]");
+            if !(endpoint.starts_with("https://") || is_local_http) {
+                let _ = tx.send(Err(
+                    "Whisper API URL must use HTTPS (or local http://127.0.0.1).".to_owned(),
+                ));
                 return;
             }
             let Ok(bytes) = std::fs::read(&audio_path) else {
@@ -2671,6 +2898,7 @@ pub fn transcribe_voice_async(
             body.extend_from_slice(&bytes);
             body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
             let config = ureq::Agent::config_builder()
+                .max_redirects(0)
                 .timeout_global(Some(std::time::Duration::from_secs(25)))
                 .build();
             let agent: ureq::Agent = config.into();
@@ -2733,6 +2961,8 @@ mod link_preview_tests {
     #[test]
     fn blocks_ssrf_and_allows_public_urls() {
         assert!(!is_safe_public_url("http://127.0.0.1/a"));
+        assert!(!is_safe_public_url("http://127.0.0.1?a.b"));
+        assert!(!is_safe_public_url("http://169.254.169.254#a.b"));
         assert!(!is_safe_public_url("http://localhost:8080"));
         assert!(!is_safe_public_url("http://169.254.169.254/latest"));
         assert!(!is_safe_public_url("http://192.168.1.5/"));
@@ -2740,6 +2970,9 @@ mod link_preview_tests {
         assert!(!is_safe_public_url("https://user:pass@1.1.1.1/"));
         assert!(!is_safe_public_url("file:///etc/passwd"));
         assert!(is_safe_public_url("https://1.1.1.1/"));
+        assert!(is_dangerous_executable_path(Path::new("/tmp/invoice.exe")));
+        assert!(is_dangerous_executable_path(Path::new("/tmp/dropper.apk")));
+        assert!(!is_dangerous_executable_path(Path::new("/tmp/video.mp4")));
     }
 
     #[test]

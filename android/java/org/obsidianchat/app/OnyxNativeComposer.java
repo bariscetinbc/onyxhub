@@ -24,6 +24,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.TextView;
 import java.lang.ref.WeakReference;
 
 public final class OnyxNativeComposer {
@@ -161,20 +162,27 @@ public final class OnyxNativeComposer {
             et.setImeOptions(
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                    | EditorInfo.IME_ACTION_NONE
+                    | EditorInfo.IME_ACTION_SEND
             );
+
+            et.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+                @Override
+                public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                    if (currentEnterToSend && actionId == EditorInfo.IME_ACTION_SEND) {
+                        try {
+                            nativeOnComposerSend(currentChatId);
+                        } catch (Throwable ignored) {
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            });
 
             et.setOnFocusChangeListener(new View.OnFocusChangeListener() {
                 @Override
                 public void onFocusChange(View v, boolean hasFocus) {
-                    try {
-                        Activity act = ownerRef != null ? ownerRef.get() : null;
-                        if (act != null && Build.VERSION.SDK_INT >= 21 && act.getWindow() != null) {
-                            act.getWindow().getDecorView().requestApplyInsets();
-                        }
-                        OnyxImeView.nativeOnInsetsChanged(hasFocus);
-                    } catch (Throwable ignored) {
-                    }
+                    // Insets are driven by real WindowInsets callbacks rather than focus guesses.
                 }
             });
 
@@ -266,13 +274,6 @@ public final class OnyxNativeComposer {
                         }
                         try {
                             OnyxImeView.nativeOnInsetsChanged(imeVisible);
-                        } catch (Throwable ignored) {
-                        }
-                        try {
-                            Activity act = ownerRef != null ? ownerRef.get() : null;
-                            if (act != null && act.getWindow() != null) {
-                                act.getWindow().getDecorView().requestApplyInsets();
-                            }
                         } catch (Throwable ignored) {
                         }
                         if (insets == null) {
@@ -447,7 +448,7 @@ public final class OnyxNativeComposer {
         boolean chatChanged = (currentChatId != chatId);
         currentChatId = chatId;
         String safeDraft = draftText != null ? draftText : "";
-        if (chatChanged || (pushText && (editSeq == expectedEditSeq || safeDraft.isEmpty()))) {
+        if (chatChanged || (pushText && editSeq == expectedEditSeq)) {
             Editable current = editText.getText();
             String currentStr = current != null ? current.toString() : "";
             if (!safeDraft.equals(currentStr)) {
@@ -489,6 +490,10 @@ public final class OnyxNativeComposer {
         lastFocusRequestGen = focusRequestGen;
 
         if (!wasShowing) {
+            View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            if (decor == null || decor.getWindowToken() == null) {
+                return;
+            }
             if (!wantsFocus) {
                 focusSink.requestFocus();
             }
@@ -512,6 +517,7 @@ public final class OnyxNativeComposer {
     }
 
     private static void clearDialogFields(boolean resetFocusGen) {
+        boolean hadDialog = (dialog != null);
         if (dialog != null) {
             try {
                 dialog.dismiss();
@@ -539,9 +545,11 @@ public final class OnyxNativeComposer {
             currentEnterToSend = true;
             lastFocusRequestGen = 0;
         }
-        try {
-            nativeOnComposerWindowFocus(false);
-        } catch (Throwable ignored) {
+        if (hadDialog) {
+            try {
+                nativeOnComposerWindowFocus(false);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

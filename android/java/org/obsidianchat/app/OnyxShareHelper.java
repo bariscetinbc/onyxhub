@@ -28,7 +28,7 @@ public final class OnyxShareHelper {
         String savedPath = "";
 
         if (stream != null) {
-            savedPath = copyStreamToInbox(activity, stream, intent.getType());
+            savedPath = copyExternalContentUriToInbox(activity, stream, intent.getType());
         }
 
         intent.setAction(null);
@@ -41,6 +41,23 @@ public final class OnyxShareHelper {
             return null;
         }
         return new String[]{safeText, savedPath};
+    }
+
+    public static String copyExternalContentUriToInbox(Activity activity, Uri uri, String intentMime) {
+        if (activity == null || uri == null) {
+            return "";
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || !"content".equalsIgnoreCase(scheme)) {
+            return "";
+        }
+        String authority = uri.getAuthority();
+        if (authority != null
+            && (authority.equalsIgnoreCase(activity.getPackageName() + ".fileprovider")
+                || authority.equalsIgnoreCase("org.obsidianchat.app.fileprovider"))) {
+            return "";
+        }
+        return copyStreamToInbox(activity, uri, intentMime);
     }
 
     private static String copyStreamToInbox(Activity activity, Uri uri, String intentMime) {

@@ -23,6 +23,21 @@ static READY_IMAGES: OnceLock<Mutex<HashMap<String, Option<ColorImage>>>> = Once
 static INFLIGHT_EMOJIS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static DECODE_TX: OnceLock<mpsc::Sender<(String, Context)>> = OnceLock::new();
 
+/// Clears cached OpenGL emoji texture handles (called when an Android Activity
+/// tears down its GL context so the next Activity never reuses stale texture IDs).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn clear_texture_cache() {
+    if let Some(m) = TEXTURE_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(m) = READY_IMAGES.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(m) = INFLIGHT_EMOJIS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 fn load_system_color_emoji_font() -> Option<Vec<u8>> {
     let candidates: &[&str] = &[
         // Linux (Arch, Debian/Ubuntu, Fedora, Nix, Flatpak host)

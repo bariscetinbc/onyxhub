@@ -44,6 +44,9 @@ public final class OnyxRelaunchActivity extends Activity {
                         if (forward.getExtras() != null) {
                             launch.putExtras(forward.getExtras());
                         }
+                        if (forward.getClipData() != null) {
+                            launch.setClipData(forward.getClipData());
+                        }
                         launch.addFlags(forward.getFlags()
                             & Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     }

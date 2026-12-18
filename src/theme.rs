@@ -406,22 +406,22 @@ impl Palette {
                 egui::style::ScrollAnimation::new(1400.0, egui::Rangef::new(0.08, 0.22));
             style.spacing.scroll = egui::style::ScrollStyle::floating();
             if is_mobile {
-                style.spacing.interact_size = vec2(36.0, 32.0);
-                style.spacing.button_padding = vec2(10.0, 6.0);
-                style.spacing.item_spacing = vec2(7.0, 7.0);
-                style.spacing.slider_width = 110.0;
-                style.spacing.menu_margin = egui::Margin::same(10);
+                style.spacing.interact_size = vec2(44.0, 44.0);
+                style.spacing.button_padding = vec2(12.0, 8.0);
+                style.spacing.item_spacing = vec2(8.0, 8.0);
+                style.spacing.slider_width = 120.0;
+                style.spacing.menu_margin = egui::Margin::same(12);
                 style.spacing.scroll.bar_width = 4.0;
                 style.spacing.scroll.floating_width = 2.0;
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+                    .insert(egui::TextStyle::Body, FontId::proportional(14.5));
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Button, FontId::proportional(13.5));
+                    .insert(egui::TextStyle::Button, FontId::proportional(14.0));
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+                    .insert(egui::TextStyle::Small, FontId::proportional(12.0));
                 style
                     .text_styles
                     .insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
@@ -451,7 +451,7 @@ impl Palette {
                 0.42
             };
             style.spacing.scroll.kinetic.stop_distance = 1.0;
-            style.spacing.scroll.kinetic.rubber_band = true;
+            style.spacing.scroll.kinetic.rubber_band = !cfg!(target_os = "android");
         });
     }
 }
@@ -1212,7 +1212,11 @@ pub fn icon_button(
         let fg = lerp_color(base_fg, palette.accent, active_t);
         paint_icon(ui.painter(), draw_rect.shrink(size * 0.24), icon, fg);
     }
-    response.on_hover_text(tooltip)
+    if cfg!(target_os = "android") {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
 }
 
 /// Paints a tasteful geometric avatar circle (inspired by ZapFast's crisp round avatars)
@@ -1348,16 +1352,16 @@ pub fn paint_zap_account_badge(
         Color32::from_rgb(0x45, 0x4f, 0x56)
     };
     let rim_col = if enabled {
-        lerp_color(accent, Color32::from_rgb(0xa8, 0xff, 0xec), 0.35)
+        lerp_color(accent, Color32::from_rgb(0xff, 0xc2, 0xc8), 0.35)
     } else {
-        Color32::from_rgb(0x70, 0x7b, 0x84)
+        Color32::from_rgb(0x70, 0x76, 0x7d)
     };
-    let dark_obsidian = Color32::from_rgb(0x0a, 0x10, 0x16);
-    let facet_top_l = lerp_color(Color32::from_rgb(0x1f, 0x30, 0x3d), accent, 0.14);
-    let facet_top_r = lerp_color(Color32::from_rgb(0x13, 0x20, 0x2a), accent, 0.10);
-    let facet_bot_r = lerp_color(Color32::from_rgb(0x0c, 0x18, 0x20), accent, 0.22);
+    let dark_obsidian = Color32::from_rgb(0x09, 0x09, 0x0b);
+    let facet_top_l = lerp_color(Color32::from_rgb(0x22, 0x19, 0x1d), accent, 0.14);
+    let facet_top_r = lerp_color(Color32::from_rgb(0x16, 0x11, 0x14), accent, 0.10);
+    let facet_bot_r = lerp_color(Color32::from_rgb(0x1c, 0x0b, 0x0e), accent, 0.22);
     let core_hi = lerp_color(accent, Color32::WHITE, 0.42);
-    let core_dark = lerp_color(accent, Color32::from_rgb(0x03, 0x12, 0x16), 0.55);
+    let core_dark = lerp_color(accent, Color32::from_rgb(0x14, 0x03, 0x06), 0.55);
 
     // Outer hexagonal obsidian crystal vertices (chat gem silhouette)
     let p_top = center + vec2(0.0, -radius * 1.00);
@@ -1539,64 +1543,64 @@ pub fn render_obsidian_gem_rgba(size: u32, has_unread: bool) -> Vec<u8> {
         if has_unread {
             let d = ((px - ux).powi(2) + (py - uy).powi(2)).sqrt();
             if d <= ur_fill {
-                return [0x34 as f32, 0xf5 as f32, 0xb8 as f32, 255.0];
+                return [0xff as f32, 0x3b as f32, 0x4e as f32, 255.0];
             } else if d <= ur_ring {
-                return [0x07 as f32, 0x0d as f32, 0x11 as f32, 255.0];
+                return [0x09 as f32, 0x09 as f32, 0x0b as f32, 255.0];
             }
         }
         if !point_in_poly(px, py, &outer) {
             return [0.0, 0.0, 0.0, 0.0];
         }
-        // Check 3 luminous message dots inside the emerald core
+        // Check 3 luminous message dots inside the crimson core
         for &(dx, dy) in &dots {
             let d2 = (px - dx).powi(2) + (py - dy).powi(2);
             if d2 <= dot_r * dot_r {
-                return [0xee as f32, 0xff as f32, 0xfa as f32, 255.0];
+                return [0xff as f32, 0xf5 as f32, 0xf6 as f32, 255.0];
             }
             // Subtle shadow under each dot for crisp pop
             let ds2 = (px - dx).powi(2) + (py - (dy + dot_r * 0.28)).powi(2);
             if ds2 <= (dot_r * 1.12).powi(2) {
-                return [0x03 as f32, 0x45 as f32, 0x3b as f32, 255.0];
+                return [0x45 as f32, 0x05 as f32, 0x0d as f32, 255.0];
             }
         }
         if point_in_poly(px, py, &core) {
             if !point_in_poly(px, py, &core_inner) {
-                // Bright crystal core rim
-                return [0x7e as f32, 0xfc as f32, 0xe0 as f32, 255.0];
+                // Bright crimson crystal core rim
+                return [0xff as f32, 0x8a as f32, 0x95 as f32, 255.0];
             }
             if py < cy && px >= cx {
-                return [0x3c as f32, 0xec as f32, 0xc2 as f32, 255.0];
+                return [0xff as f32, 0x4b as f32, 0x5c as f32, 255.0];
             } else if py >= cy && px >= cx {
-                return [0x04 as f32, 0x72 as f32, 0x5d as f32, 255.0];
+                return [0x7a as f32, 0x08 as f32, 0x14 as f32, 255.0];
             } else if py < cy {
-                return [0x00 as f32, 0xc4 as f32, 0x9b as f32, 255.0];
+                return [0xe5 as f32, 0x19 as f32, 0x2b as f32, 255.0];
             } else {
-                return [0x00 as f32, 0x9e as f32, 0x7d as f32, 255.0];
+                return [0xb8 as f32, 0x0e as f32, 0x1f as f32, 255.0];
             }
         }
         if point_in_poly(px, py, &inner_body) {
             // Subtle vertical top crystal ridge line
             if py < cy - r * 0.54 && (px - cx).abs() < (r * 0.035).max(0.55) {
-                return [0x6c as f32, 0xfc as f32, 0xe0 as f32, 255.0];
+                return [0xff as f32, 0x7a as f32, 0x86 as f32, 255.0];
             }
             if py < cy && px < cx {
-                return [0x24 as f32, 0x38 as f32, 0x47 as f32, 255.0];
+                return [0x22 as f32, 0x19 as f32, 0x1d as f32, 255.0];
             } else if py < cy {
-                return [0x14 as f32, 0x24 as f32, 0x30 as f32, 255.0];
+                return [0x16 as f32, 0x11 as f32, 0x14 as f32, 255.0];
             } else if px >= cx {
-                return [0x0d as f32, 0x2b as f32, 0x2a as f32, 255.0];
+                return [0x20 as f32, 0x0b as f32, 0x0e as f32, 255.0];
             } else {
-                return [0x0a as f32, 0x12 as f32, 0x19 as f32, 255.0];
+                return [0x09 as f32, 0x09 as f32, 0x0b as f32, 255.0];
             }
         }
         if point_in_poly(px, py, &tail_shard) {
-            return [0x00 as f32, 0xa8 as f32, 0x84 as f32, 255.0];
+            return [0xe5 as f32, 0x19 as f32, 0x2b as f32, 255.0];
         }
-        // Luminous outer crystal rim gradient (bright mint-cyan top -> deep emerald bottom)
+        // Luminous outer crystal rim gradient (bright crimson-rose top -> deep ruby bottom)
         let t = ((py - (cy - r)) / (2.0 * r)).clamp(0.0, 1.0);
-        let rr = 0x6c as f32 * (1.0 - t) + 0x00 as f32 * t;
-        let gg = 0xfc as f32 * (1.0 - t) + 0xa8 as f32 * t;
-        let bb = 0xe0 as f32 * (1.0 - t) + 0x84 as f32 * t;
+        let rr = 0xff as f32 * (1.0 - t) + 0x9e as f32 * t;
+        let gg = 0x66 as f32 * (1.0 - t) + 0x0b as f32 * t;
+        let bb = 0x75 as f32 * (1.0 - t) + 0x1a as f32 * t;
         [rr, gg, bb, 255.0]
     };
 
@@ -2122,13 +2126,19 @@ fn build_doodle_tile_image(color: Color32) -> egui::ColorImage {
     }
 }
 
-/// Sleek iOS/ZapZap-style toggle switch.
+/// Sleek toggle switch (Material 3 50x30 sizing on Android/mobile, compact 40x22 on desktop).
 pub fn toggle_switch(ui: &mut Ui, palette: &Palette, on: &mut bool) -> Response {
-    let desired_size = vec2(40.0, 22.0);
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    let desired_size = if is_mobile {
+        vec2(50.0, 30.0)
+    } else {
+        vec2(40.0, 22.0)
+    };
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
+        crate::android_bridge::android_haptic(2);
     }
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -2172,7 +2182,11 @@ pub fn pill_chip(
     let tmp_galley =
         ui.painter()
             .layout_no_wrap(text.clone(), FontId::proportional(12.5), palette.secondary);
-    let size = Vec2::new(tmp_galley.size().x + 22.0, 28.0);
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    let size = Vec2::new(
+        tmp_galley.size().x + if is_mobile { 26.0 } else { 22.0 },
+        if is_mobile { 34.0 } else { 28.0 },
+    );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let ctx = ui.ctx();
