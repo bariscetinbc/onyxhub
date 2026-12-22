@@ -272,23 +272,15 @@ jobs:
           path: dist/onyxhub-*-windows-x86_64.zip
 
   build-macos:
-    name: macOS (${{ matrix.label }})
+    name: macOS (arm64 & x86_64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            label: arm64
-          - target: x86_64-apple-darwin
-            label: x86_64
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
+      - name: Install Rust stable (arm64 & x86_64 targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Resolve release tag
         id: meta
@@ -299,20 +291,15 @@ jobs:
           TAG="${INPUT_TAG:-$REF_NAME}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Build macOS release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build macOS release binaries (arm64 & x86_64)
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
 
-      - name: Package macOS .app archive
+      - name: Package macOS .app archives
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          MATRIX_TARGET: ${{ matrix.target }}
-          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          APP_DIR="dist/OnyxHub.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp "target/${MATRIX_TARGET}/release/onyxhub" "$APP_DIR/Contents/MacOS/onyxhub"
-          chmod +x "$APP_DIR/Contents/MacOS/onyxhub"
-          cp LICENSE README.md CHANGELOG.md "$APP_DIR/Contents/Resources/"
           ICONSET_DIR="dist/OnyxHub.iconset"
           rm -rf "$ICONSET_DIR"
           mkdir -p "$ICONSET_DIR"
@@ -326,9 +313,20 @@ jobs:
           sips -z 512 512   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
           sips -z 512 512   packaging/onyxhub-1024.png --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
           cp packaging/onyxhub-1024.png "$ICONSET_DIR/icon_512x512@2x.png"
-          iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/OnyxHub.icns"
+          iconutil -c icns "$ICONSET_DIR" -o "dist/OnyxHub.icns"
+
           VERSION="${RELEASE_TAG#v}"
-          cat > "$APP_DIR/Contents/Info.plist" << EOF
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+            MATRIX_TARGET="${pair%%:*}"
+            MATRIX_LABEL="${pair##*:}"
+            APP_DIR="dist/OnyxHub.app"
+            rm -rf "$APP_DIR"
+            mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+            cp "target/${MATRIX_TARGET}/release/onyxhub" "$APP_DIR/Contents/MacOS/onyxhub"
+            chmod +x "$APP_DIR/Contents/MacOS/onyxhub"
+            cp LICENSE README.md CHANGELOG.md "$APP_DIR/Contents/Resources/"
+            cp "dist/OnyxHub.icns" "$APP_DIR/Contents/Resources/OnyxHub.icns"
+            cat > "$APP_DIR/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -354,11 +352,12 @@ jobs:
           </dict>
           </plist>
           EOF
-          tar -C dist -czf "dist/onyxhub-${RELEASE_TAG}-macos-${MATRIX_LABEL}.tar.gz" "OnyxHub.app"
+            tar -C dist -czf "dist/onyxhub-${RELEASE_TAG}-macos-${MATRIX_LABEL}.tar.gz" "OnyxHub.app"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.label }}
+          name: release-macos
           path: dist/onyxhub-*-macos-*.tar.gz
 
   build-android:
