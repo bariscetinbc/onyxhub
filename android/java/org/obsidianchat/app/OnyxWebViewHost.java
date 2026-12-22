@@ -358,19 +358,19 @@ public final class OnyxWebViewHost {
             || lower.startsWith("blob:")
             || lower.startsWith("data:")
             || lower.startsWith("javascript:")) {
-            if (request.isForMainFrame() && isCleartextMicrosoftUrl(lower)) {
-                view.loadUrl("https://" + u.substring(7));
-                return true;
-            }
-            if (isTeamsLauncherTrap(lower)) {
-                recoverWebViewToHome(accountId, view, isPopup, u);
-                return true;
-            }
             if (request.isForMainFrame()
                 && (lower.startsWith("http://localhost")
                     || lower.startsWith("https://localhost")
                     || lower.startsWith("http://127.0.0.1")
                     || lower.startsWith("https://127.0.0.1"))) {
+                recoverWebViewToHome(accountId, view, isPopup, u);
+                return true;
+            }
+            if (request.isForMainFrame() && lower.startsWith("http://")) {
+                view.loadUrl("https://" + u.substring(7));
+                return true;
+            }
+            if (isTeamsLauncherTrap(lower)) {
                 recoverWebViewToHome(accountId, view, isPopup, u);
                 return true;
             }
@@ -547,7 +547,7 @@ public final class OnyxWebViewHost {
             ws.setBuiltInZoomControls(true);
             ws.setDisplayZoomControls(false);
             ws.setCacheMode(WebSettings.LOAD_DEFAULT);
-            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
             if (ua != null) {
                 ws.setUserAgentString(ua);
             }
@@ -627,10 +627,14 @@ public final class OnyxWebViewHost {
             }
         }
 
-        final String retryTarget =
-            (failingUrl != null && (failingUrl.startsWith("https://") || failingUrl.startsWith("http://")))
-                ? failingUrl
-                : homeUrl;
+        final String retryTarget;
+        if (failingUrl != null && failingUrl.startsWith("https://")) {
+            retryTarget = failingUrl;
+        } else if (failingUrl != null && failingUrl.startsWith("http://")) {
+            retryTarget = "https://" + failingUrl.substring(7);
+        } else {
+            retryTarget = homeUrl;
+        }
 
         if (retries < 2) {
             ERROR_RETRIES.put(accountId, retries + 1);
@@ -1060,6 +1064,9 @@ public final class OnyxWebViewHost {
         }
         try {
             if (!containerAttached) {
+                if (!OnyxMainActivity.isForeground()) {
+                    return;
+                }
                 wm.addView(container, lp);
                 containerAttached = true;
             } else {

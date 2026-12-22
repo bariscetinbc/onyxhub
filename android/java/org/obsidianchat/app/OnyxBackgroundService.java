@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class OnyxBackgroundService extends Service {
     public static final String ACTION_RESTART_BG = "org.obsidianchat.app.ACTION_RESTART_BG";
+    private static final String EXTRA_FROM_BOOT = "onyxhub_from_boot";
     private static final String PREFS_NAME = "onyxhub_bg";
     private static final String KEY_ENABLED = "enabled";
     private static final String BG_CHANNEL_ID = "onyxhub_background_sync";
@@ -59,7 +60,7 @@ public final class OnyxBackgroundService extends Service {
             .putBoolean(KEY_ENABLED, enabled)
             .apply();
         if (enabled) {
-            startServiceIfAllowed(appCtx);
+            startServiceIfAllowed(appCtx, OnyxMainActivity.isForeground(), false);
         } else {
             cancelScheduledRestart(appCtx);
             try {
@@ -70,11 +71,23 @@ public final class OnyxBackgroundService extends Service {
     }
 
     public static void startServiceIfAllowed(Context ctx) {
+        startServiceIfAllowed(ctx, OnyxMainActivity.isForeground(), false);
+    }
+
+    public static void startServiceIfAllowed(Context ctx, boolean fromForeground, boolean fromBoot) {
         if (ctx == null || !isEnabled(ctx)) {
             return;
         }
         Context appCtx = ctx.getApplicationContext();
+        // On Android 12+ (API 31+), starting a foreground service while backgrounded is blocked
+        // unless the user granted battery-optimization exemption; avoid triggering FGS crashes.
+        if (!fromForeground && Build.VERSION.SDK_INT >= 31 && !isIgnoringBatteryOptimizations(appCtx)) {
+            return;
+        }
         Intent intent = new Intent(appCtx, OnyxBackgroundService.class);
+        if (fromBoot) {
+            intent.putExtra(EXTRA_FROM_BOOT, true);
+        }
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 appCtx.startForegroundService(intent);
@@ -350,6 +363,17 @@ public final class OnyxBackgroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         mTimedOut = false;
         mStartFailed = false;
+        // If Android auto-restarted this service with a null intent while backgrounded on API 31+
+        // without battery exemption, exit cleanly instead of throwing ForegroundServiceStartNotAllowed.
+        if (intent == null
+            && Build.VERSION.SDK_INT >= 31
+            && !OnyxMainActivity.isForeground()
+            && !isIgnoringBatteryOptimizations(this)) {
+            sRunning = false;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        boolean fromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
         ensureBackgroundChannel();
         Notification notification = buildForegroundNotification();
 
@@ -362,7 +386,10 @@ public final class OnyxBackgroundService extends Service {
                 startForeground(BG_NOTIF_ID, notification);
             }
         } catch (Throwable err) {
-            if (Build.VERSION.SDK_INT >= 29) {
+            // Android 15 (API 35+) forbids starting dataSync FGS from BOOT_COMPLETED; avoid fallback crash.
+            boolean allowDataSyncFallback = Build.VERSION.SDK_INT >= 29
+                && !(fromBoot && Build.VERSION.SDK_INT >= 35);
+            if (allowDataSyncFallback) {
                 try {
                     startForeground(BG_NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                 } catch (Throwable ignored) {
@@ -381,6 +408,14 @@ public final class OnyxBackgroundService extends Service {
 
         if (!isEnabled(this)) {
             sRunning = false;
+            try {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                } else {
+                    stopForeground(true);
+                }
+            } catch (Throwable ignored) {
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -402,7 +437,9 @@ public final class OnyxBackgroundService extends Service {
             }, "onyxhub-bg-boot");
             bootThread.start();
         }
-        return START_STICKY;
+        // Use START_NOT_STICKY so Android 12–16 never auto-restarts this foreground service
+        // in the background without foreground-service exemption.
+        return START_NOT_STICKY;
     }
 
     private void ensureBackgroundChannel() {

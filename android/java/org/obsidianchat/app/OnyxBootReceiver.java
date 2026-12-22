@@ -14,7 +14,8 @@ public final class OnyxBootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
             || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             if (OnyxBackgroundService.isEnabled(context)) {
-                OnyxBackgroundService.startServiceIfAllowed(context);
+                boolean fromBoot = Intent.ACTION_BOOT_COMPLETED.equals(action);
+                OnyxBackgroundService.startServiceIfAllowed(context, false, fromBoot);
             }
         }
     }

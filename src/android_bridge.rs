@@ -632,6 +632,9 @@ mod imp {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
+            if ttf_parser::Face::parse(&bytes, 0).is_err() {
+                continue;
+            }
             fonts.font_data.insert(
                 (*name).to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -2261,7 +2264,32 @@ mod imp {
     }
 
     fn start_pairing_keepalive_on_env(env: &mut jni::Env<'_>, activity: &JObject<'_>) -> bool {
-        let res = (|| -> jni::errors::Result<()> {
+        let res = (|| -> jni::errors::Result<bool> {
+            // On Android 12–16, starting a dataSync foreground service while backgrounded
+            // throws ForegroundServiceStartNotAllowedException / ForegroundServiceDidNotStartInTimeException.
+            if AndroidApp::sdk_version() >= 31 {
+                if let Ok(Some(main_cls)) = load_app_class(
+                    env,
+                    activity,
+                    &MAIN_ACTIVITY_CLS,
+                    "org.obsidianchat.app.OnyxMainActivity",
+                ) {
+                    let is_fg = env
+                        .call_static_method(
+                            &main_cls,
+                            jni_str!("isForeground"),
+                            jni_sig!("()Z"),
+                            &[],
+                        )
+                        .and_then(|v| v.z())
+                        .unwrap_or(false);
+                    clear_if_exception(env);
+                    if !is_fg {
+                        return Ok(false);
+                    }
+                }
+                clear_if_exception(env);
+            }
             let intent = build_keepalive_service_intent(env, activity)?;
             if AndroidApp::sdk_version() >= 26 {
                 let _ = env.call_method(
@@ -2278,13 +2306,14 @@ mod imp {
                     &[JValue::Object(&intent)],
                 )?;
             }
-            Ok(())
+            Ok(true)
         })();
-        if res.is_err() {
-            clear_if_exception(env);
-            false
-        } else {
-            true
+        match res {
+            Ok(ok) => ok,
+            Err(_) => {
+                clear_if_exception(env);
+                false
+            }
         }
     }
 
@@ -2602,7 +2631,7 @@ mod imp {
         let slot = FILE_PICKER_TX.get_or_init(|| Mutex::new(None));
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let posted = run_on_activity_main_thread(|env, activity| {
-            let ok = (|| -> jni::errors::Result<()> {
+            let ok = (|| -> jni::errors::Result<bool> {
                 let Some(cls) = load_app_class(
                     env,
                     activity,
@@ -2610,7 +2639,7 @@ mod imp {
                     "org.obsidianchat.app.OnyxMainActivity",
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let _ = env.call_static_method(
                     &cls,
@@ -2618,9 +2647,9 @@ mod imp {
                     jni_sig!("(Landroid/app/Activity;)V"),
                     &[JValue::Object(activity)],
                 )?;
-                Ok(())
+                Ok(true)
             })()
-            .is_ok();
+            .unwrap_or(false);
             clear_if_exception(env);
             if !ok {
                 on_file_picked(String::new());
@@ -2975,12 +3004,33 @@ mod imp {
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let _ = release_media_recorder_locked(env, &mut guard, false);
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
             let res = (|| -> jni::errors::Result<()> {
-                let mr = env.new_object(
-                    jni_str!("android/media/MediaRecorder"),
-                    jni_sig!("()V"),
-                    &[],
-                )?;
+                // On Android 12+ (API 31+), use MediaRecorder(Context) so microphone
+                // AttributionSource is bound to OnyxHub instead of failing on HyperOS/Android 14–16.
+                let mr = if AndroidApp::sdk_version() >= 31 {
+                    match env.new_object(
+                        jni_str!("android/media/MediaRecorder"),
+                        jni_sig!("(Landroid/content/Context;)V"),
+                        &[JValue::Object(&activity)],
+                    ) {
+                        Ok(obj) => obj,
+                        Err(_) => {
+                            clear_if_exception(env);
+                            env.new_object(
+                                jni_str!("android/media/MediaRecorder"),
+                                jni_sig!("()V"),
+                                &[],
+                            )?
+                        }
+                    }
+                } else {
+                    env.new_object(
+                        jni_str!("android/media/MediaRecorder"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?
+                };
                 let setup = (|| -> jni::errors::Result<()> {
                     env.call_method(
                         &mr,
@@ -3040,6 +3090,7 @@ mod imp {
                 clear_if_exception(env);
                 start_err = Some(format!("Android microphone error: {e}"));
             }
+            std::mem::forget(activity);
             Ok(())
         });
 

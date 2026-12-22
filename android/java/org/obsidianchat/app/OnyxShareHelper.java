@@ -11,7 +11,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 
 public final class OnyxShareHelper {
-    private static final long MAX_SHARE_BYTES = 25L * 1024L * 1024L;
+    private static final long MAX_SHARE_BYTES = 64L * 1024L * 1024L;
 
     public static String[] consumePendingShare(Activity activity) {
         if (activity == null) {

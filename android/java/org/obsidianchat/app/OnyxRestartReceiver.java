@@ -13,7 +13,7 @@ public final class OnyxRestartReceiver extends BroadcastReceiver {
         }
         if (OnyxBackgroundService.ACTION_RESTART_BG.equals(intent.getAction())) {
             if (OnyxBackgroundService.isEnabled(context)) {
-                OnyxBackgroundService.startServiceIfAllowed(context);
+                OnyxBackgroundService.startServiceIfAllowed(context, false, false);
             }
         }
     }

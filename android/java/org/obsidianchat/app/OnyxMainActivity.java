@@ -20,6 +20,11 @@ public final class OnyxMainActivity extends NativeActivity {
     // service keeps the process alive after this screen was closed, opening OnyxHub again
     // must start in a fresh process, otherwise the app would close immediately.
     private static boolean sNativeUiStarted = false;
+    private static volatile boolean sIsResumed = false;
+
+    public static boolean isForeground() {
+        return sIsResumed;
+    }
 
     private static native boolean nativeOnBackPressed();
     private static native void nativeOnActivityDestroy();
@@ -44,6 +49,7 @@ public final class OnyxMainActivity extends NativeActivity {
 
     @Override
     protected void onResume() {
+        sIsResumed = true;
         super.onResume();
         try {
             OnyxWebViewHost.onHostResume();
@@ -53,6 +59,7 @@ public final class OnyxMainActivity extends NativeActivity {
 
     @Override
     protected void onPause() {
+        sIsResumed = false;
         super.onPause();
         try {
             OnyxWebViewHost.onHostPause();
@@ -214,6 +221,7 @@ public final class OnyxMainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        sIsResumed = false;
         try {
             OnyxNativeComposer.destroy();
         } catch (Throwable ignored) {

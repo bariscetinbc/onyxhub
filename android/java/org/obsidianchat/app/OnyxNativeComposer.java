@@ -490,6 +490,9 @@ public final class OnyxNativeComposer {
         lastFocusRequestGen = focusRequestGen;
 
         if (!wasShowing) {
+            if (!OnyxMainActivity.isForeground()) {
+                return;
+            }
             View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
             if (decor == null || decor.getWindowToken() == null) {
                 return;

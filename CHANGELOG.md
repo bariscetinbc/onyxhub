@@ -2,6 +2,16 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.3.1
+
+### Android 14–16 / HyperOS Crash, Foreground Service, WebView & Microphone Fixes
+- **Fixed Reopen Crash (`winit` Event Loop)**: Stopped resetting the per-process native UI startup guard on activity exit so reopening OnyxHub after Android destroys the screen hands off cleanly to a fresh process instead of crashing with a duplicate event-loop panic, and added an on-device panic log writer for diagnostics.
+- **Fixed Android 14–16 Foreground Service Crashes**: Switched `OnyxBackgroundService` to `START_NOT_STICKY`, guarded background/boot service starts and pairing keep-alive against starting foreground services while backgrounded without battery exemption, and prevented Android 15 `BOOT_COMPLETED` `dataSync` fallback crashes.
+- **Fixed Teams / Web App Cleartext Redirect Errors**: Added an Android Network Security Config permitting loopback OAuth callbacks while keeping HTTPS-by-default, upgraded non-loopback `http://` WebView redirects and cleartext errors automatically to `https://`, enabled `MIXED_CONTENT_COMPATIBILITY_MODE` for SSO pages, and guarded WebView/composer window attachment on live foreground state.
+- **Fixed Android 12–16 Voice Recording, Fonts & File Picker**: Switched `MediaRecorder` to the `Context`-attributed constructor on Android 12–16 (fixing HyperOS/Android 14–16 mic errors), validated system fonts with `ttf-parser` before loading them into egui, raised the Android attachment copy limit to 64 MB, and hardened the file picker callback path.
+
+---
+
 ## v3.3.0
 
 ### Black & Red Brand Icon Across All Platforms, Android Material 3 Redesign, Security Hardening & Voice/Video Fixes
