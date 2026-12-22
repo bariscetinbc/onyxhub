@@ -2,6 +2,16 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v3.3.2
+
+### Instant Android First Start (Fixes "OnyxHub isn't responding" ANR) & Single-Runner macOS Builds
+- **Non-Blocking Android Startup**: Offloaded saved-state loading, JSON parsing, journal replay, Android system font loading, and background-service sync off the UI thread on Android so the first frame paints immediately and Android never triggers an "OnyxHub isn't responding" (ANR) dialog on first launch.
+- **Prevented Accidental WebView Init on Pause**: Stopped `OnyxWebViewHost.flushCookies()` and `clearSessionData()` from lazily initializing the Chromium WebView engine on the Android main thread when no web app tab was ever opened.
+- **Frame-Budgeted Live Sync & Deferred Startup IPC**: Capped per-frame live event draining on Android (at most one history-sync chunk per frame) and deferred non-critical startup Binder IPC calls past the initial frames so input remains smooth during initial WhatsApp sync.
+- **Single-Runner macOS CI Builds**: Combined Apple Silicon (`arm64`) and Intel (`x86_64`) macOS builds into one GitHub Actions job to avoid macOS runner capacity timeouts.
+
+---
+
 ## v3.3.1
 
 ### Android 14–16 / HyperOS Crash, Foreground Service, WebView & Microphone Fixes

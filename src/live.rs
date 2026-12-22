@@ -3765,6 +3765,33 @@ impl LiveManager {
         }
         out
     }
+
+    /// Drains up to `max_events` (and at most 1 heavy `HistorySync` batch per frame)
+    /// so Android's UI / `ALooper` thread never stalls > 5s during initial sync bursts.
+    pub fn drain_events_limited(&self, max_events: usize) -> (Vec<LiveEvent>, bool) {
+        let mut out = Vec::new();
+        let mut has_more = false;
+        let cap = max_events.max(1);
+        if let Ok(rx) = self.evt_rx.lock() {
+            while out.len() < cap {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        let is_heavy = matches!(ev, LiveEvent::HistoryBatch { .. });
+                        out.push(ev);
+                        if is_heavy {
+                            has_more = true;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if out.len() >= cap {
+                has_more = true;
+            }
+        }
+        (out, has_more)
+    }
 }
 
 fn finalize_history_sync_messages(msgs: &mut Vec<LiveMessageData>) {

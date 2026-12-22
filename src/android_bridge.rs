@@ -591,79 +591,85 @@ mod imp {
     }
 
     pub fn install_android_system_fonts(ctx: &egui::Context) {
-        const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
-        const FALLBACK_FONTS: &[(&str, &str)] = &[
-            ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
-            ("android_roboto_medium", "/system/fonts/Roboto-Medium.ttf"),
-            (
-                "android_arabic",
-                "/system/fonts/NotoNaskhArabic-Regular.ttf",
-            ),
-            ("android_hebrew", "/system/fonts/NotoSansHebrew-Regular.ttf"),
-            (
-                "android_devanagari",
-                "/system/fonts/NotoSansDevanagari-Regular.ttf",
-            ),
-            ("android_thai", "/system/fonts/NotoSansThai-Regular.ttf"),
-            (
-                "android_georgian",
-                "/system/fonts/NotoSansGeorgian-Regular.ttf",
-            ),
-            (
-                "android_armenian",
-                "/system/fonts/NotoSansArmenian-Regular.ttf",
-            ),
-            (
-                "android_bengali",
-                "/system/fonts/NotoSansBengali-Regular.ttf",
-            ),
-            ("android_tamil", "/system/fonts/NotoSansTamil-Regular.ttf"),
-        ];
+        // Load & validate Android system fonts on a background thread so cold start
+        // never blocks android_main / NativeActivity before Frame 1 (prevents startup ANR).
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("onyxhub-android-fonts".to_owned())
+            .spawn(move || {
+                const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
+                const FALLBACK_FONTS: &[(&str, &str)] = &[
+                    ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
+                    ("android_roboto_medium", "/system/fonts/Roboto-Medium.ttf"),
+                    (
+                        "android_arabic",
+                        "/system/fonts/NotoNaskhArabic-Regular.ttf",
+                    ),
+                    ("android_hebrew", "/system/fonts/NotoSansHebrew-Regular.ttf"),
+                    (
+                        "android_devanagari",
+                        "/system/fonts/NotoSansDevanagari-Regular.ttf",
+                    ),
+                    ("android_thai", "/system/fonts/NotoSansThai-Regular.ttf"),
+                    (
+                        "android_georgian",
+                        "/system/fonts/NotoSansGeorgian-Regular.ttf",
+                    ),
+                    (
+                        "android_armenian",
+                        "/system/fonts/NotoSansArmenian-Regular.ttf",
+                    ),
+                    (
+                        "android_bengali",
+                        "/system/fonts/NotoSansBengali-Regular.ttf",
+                    ),
+                    ("android_tamil", "/system/fonts/NotoSansTamil-Regular.ttf"),
+                ];
 
-        let mut fonts = egui::FontDefinitions::default();
-        let mut loaded_any = false;
-        for (name, path) in FALLBACK_FONTS {
-            let Ok(meta) = std::fs::metadata(path) else {
-                continue;
-            };
-            if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            if ttf_parser::Face::parse(&bytes, 0).is_err() {
-                continue;
-            }
-            fonts.font_data.insert(
-                (*name).to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            if *name == "android_roboto" {
-                // Put native Android Roboto FIRST so Latin text renders in crisp Android
-                // typography instead of desktop Ubuntu-Light.
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, (*name).to_owned());
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Monospace)
-                    .or_default()
-                    .push((*name).to_owned());
-            } else {
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .push((*name).to_owned());
-            }
-            loaded_any = true;
-        }
-        if loaded_any {
-            ctx.set_fonts(fonts);
-        }
+                let mut fonts = egui::FontDefinitions::default();
+                let mut loaded_any = false;
+                for (name, path) in FALLBACK_FONTS {
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        continue;
+                    };
+                    if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(path) else {
+                        continue;
+                    };
+                    if ttf_parser::Face::parse(&bytes, 0).is_err() {
+                        continue;
+                    }
+                    fonts.font_data.insert(
+                        (*name).to_owned(),
+                        Arc::new(egui::FontData::from_owned(bytes)),
+                    );
+                    if *name == "android_roboto" {
+                        fonts
+                            .families
+                            .entry(egui::FontFamily::Proportional)
+                            .or_default()
+                            .insert(0, (*name).to_owned());
+                        fonts
+                            .families
+                            .entry(egui::FontFamily::Monospace)
+                            .or_default()
+                            .push((*name).to_owned());
+                    } else {
+                        fonts
+                            .families
+                            .entry(egui::FontFamily::Proportional)
+                            .or_default()
+                            .push((*name).to_owned());
+                    }
+                    loaded_any = true;
+                }
+                if loaded_any {
+                    ctx.set_fonts(fonts);
+                    ctx.request_repaint();
+                }
+            });
     }
 
     fn ime_view_slot() -> &'static Mutex<Option<Global<JObject<'static>>>> {
@@ -3528,51 +3534,59 @@ mod imp {
 
     pub fn set_android_background_enabled(enabled: bool) {
         invalidate_bg_status_caches();
-        let used_cached = (|| -> bool {
-            let Some(vm) = get_java_vm() else {
-                return false;
-            };
-            let mut invoked = false;
-            let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-                ensure_app_context_and_bg_class(env);
-                if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
-                    if env
-                        .call_static_method(
-                            &cls,
-                            jni_str!("setEnabled"),
-                            jni_sig!("(Landroid/content/Context;Z)V"),
-                            &[JValue::Object(&ctx), JValue::Bool(enabled)],
-                        )
-                        .is_ok()
-                    {
-                        invoked = true;
-                    }
-                }
-                clear_if_exception(env);
-                Ok(())
-            });
-            invoked
-        })();
+        // Run off the UI / Java main thread so SharedPreferences I/O and AlarmManager/Service
+        // IPC never contribute to startup ANR.
+        let _ = std::thread::Builder::new()
+            .name("onyxhub-bg-toggle".to_owned())
+            .spawn(move || {
+                let used_cached = (|| -> bool {
+                    let Some(vm) = get_java_vm() else {
+                        return false;
+                    };
+                    let mut invoked = false;
+                    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                        ensure_app_context_and_bg_class(env);
+                        if let (Some(ctx), Some(cls)) =
+                            (cached_app_context(env), cached_bg_class(env))
+                        {
+                            if env
+                                .call_static_method(
+                                    &cls,
+                                    jni_str!("setEnabled"),
+                                    jni_sig!("(Landroid/content/Context;Z)V"),
+                                    &[JValue::Object(&ctx), JValue::Bool(enabled)],
+                                )
+                                .is_ok()
+                            {
+                                invoked = true;
+                            }
+                        }
+                        clear_if_exception(env);
+                        Ok(())
+                    });
+                    invoked
+                })();
 
-        if !used_cached {
-            let _ = run_on_activity_main_thread(move |env, activity| {
-                cache_app_context_and_bg_class(env, activity, None);
-                if let Ok(Some(cls)) = load_app_class(
-                    env,
-                    activity,
-                    &BG_SERVICE_CLS,
-                    "org.obsidianchat.app.OnyxBackgroundService",
-                ) {
-                    let _ = env.call_static_method(
-                        &cls,
-                        jni_str!("setEnabled"),
-                        jni_sig!("(Landroid/content/Context;Z)V"),
-                        &[JValue::Object(activity), JValue::Bool(enabled)],
-                    );
+                if !used_cached {
+                    let _ = run_on_activity_main_thread(move |env, activity| {
+                        cache_app_context_and_bg_class(env, activity, None);
+                        if let Ok(Some(cls)) = load_app_class(
+                            env,
+                            activity,
+                            &BG_SERVICE_CLS,
+                            "org.obsidianchat.app.OnyxBackgroundService",
+                        ) {
+                            let _ = env.call_static_method(
+                                &cls,
+                                jni_str!("setEnabled"),
+                                jni_sig!("(Landroid/content/Context;Z)V"),
+                                &[JValue::Object(activity), JValue::Bool(enabled)],
+                            );
+                        }
+                        clear_if_exception(env);
+                    });
                 }
-                clear_if_exception(env);
             });
-        }
     }
 
     pub fn android_background_is_running() -> bool {

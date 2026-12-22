@@ -484,6 +484,7 @@ pub struct ObsidianApp {
 
     // Persistence & screenshot automation
     pub state_path: Option<PathBuf>,
+    pub startup_load_rx: Option<std::sync::mpsc::Receiver<StartupLoadPayload>>,
     pub screenshot_path: Option<PathBuf>,
     pub screenshot_started: std::time::Instant,
     pub frames_drawn: u32,
@@ -491,6 +492,138 @@ pub struct ObsidianApp {
     pub screenshot_requested: bool,
     pub screenshot_saved: Arc<AtomicBool>,
     pub dirty: bool,
+}
+
+pub struct StartupLoadPayload {
+    persisted: PersistedState,
+    healed_ids: bool,
+    max_id: u64,
+    replayed_journal: Vec<JournalEvent>,
+    journal_seq: u64,
+}
+
+fn prepare_persisted_state(state_path: Option<&PathBuf>, is_screenshot: bool) -> StartupLoadPayload {
+    let mut persisted = if let Some(p) = state_path {
+        match std::fs::read_to_string(p) {
+            Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
+                Ok(st) => st,
+                Err(_) => {
+                    let bak = p.with_extension(format!(
+                        "json.corrupt.{}",
+                        chrono::Utc::now().timestamp()
+                    ));
+                    let _ = std::fs::copy(p, &bak);
+                    initial_state()
+                }
+            },
+            Err(_) => initial_state(),
+        }
+    } else {
+        initial_state()
+    };
+    if persisted.settings.app_lock_enabled
+        && !persisted.settings.app_lock_pin.trim().is_empty()
+        && !persisted.settings.app_lock_pin.starts_with("pbkdf2$")
+    {
+        persisted.settings.app_lock_pin =
+            crate::model::hash_app_lock_pin(&persisted.settings.app_lock_pin);
+    }
+
+    // Compute the highest existing ID across all persisted entities so `alloc_id()`
+    // NEVER collides after a restart, and self-heal any duplicate account IDs already
+    // saved in state.json (which previously caused clicking one web app to open another).
+    let mut max_id: u64 = 10_000;
+    for acc in &persisted.accounts {
+        max_id = max_id.max(acc.id);
+        for chat in &acc.chats {
+            max_id = max_id.max(chat.id);
+            for msg in &chat.messages {
+                max_id = max_id.max(msg.id);
+            }
+        }
+    }
+    for dl in &persisted.downloads {
+        max_id = max_id.max(dl.id);
+    }
+    let mut healed_ids = false;
+    let mut seen_acc_ids: HashSet<u64> = HashSet::new();
+    for acc in &mut persisted.accounts {
+        if !seen_acc_ids.insert(acc.id) {
+            max_id += 1;
+            acc.id = max_id;
+            seen_acc_ids.insert(acc.id);
+            healed_ids = true;
+        }
+        let mut seen_chat_ids: HashSet<u64> = HashSet::new();
+        for chat in &mut acc.chats {
+            if !seen_chat_ids.insert(chat.id) {
+                max_id += 1;
+                chat.id = max_id;
+                seen_chat_ids.insert(chat.id);
+                healed_ids = true;
+            }
+        }
+    }
+
+    // Ensure logged-out or unlinked WhatsApp accounts never keep stale chats on disk/screen
+    for acc in &mut persisted.accounts {
+        if acc.provider == AccountProvider::WhatsApp {
+            if !has_saved_session(acc.id) {
+                acc.chats.clear();
+                acc.active_chat_id = None;
+                acc.contact_names.clear();
+                acc.lid_pn_map.clear();
+                acc.live_synced = false;
+                acc.phone = "Not linked".to_owned();
+            } else if !acc.live_synced {
+                acc.chats.retain(|c| c.wa_jid.is_some());
+                if acc
+                    .active_chat_id
+                    .is_some_and(|id| !acc.chats.iter().any(|c| c.id == id))
+                {
+                    acc.active_chat_id = acc.chats.first().map(|c| c.id);
+                }
+            }
+        }
+        if acc.provider == AccountProvider::WhatsApp {
+            if sanitize_account_lid_pn_state(acc) {
+                healed_ids = true;
+            }
+            let before_len = acc.chats.len();
+            merge_duplicate_chats(acc);
+            if acc.chats.len() != before_len {
+                healed_ids = true;
+            }
+        }
+    }
+    persisted.downloads.retain(|d| {
+        !matches!(
+            d.filename.as_str(),
+            "Courier_Manifest.pdf" | "Release_Checklist_v2.pdf" | "Obsidian_UI_Specs.pdf"
+        )
+    });
+
+    if state_path.is_none_or(|p| !p.exists()) && persisted.accounts.is_empty() {
+        let fallback = initial_state();
+        persisted.accounts = fallback.accounts;
+        persisted.active_account_id = fallback.active_account_id;
+    }
+
+    let replayed_journal = if is_screenshot {
+        Vec::new()
+    } else {
+        sweep_old_shared_inbox_files();
+        load_live_journal()
+    };
+    let journal_seq = live_journal_seq();
+
+    StartupLoadPayload {
+        persisted,
+        healed_ids,
+        max_id,
+        replayed_journal,
+        journal_seq,
+    }
 }
 
 impl ObsidianApp {
@@ -506,105 +639,39 @@ impl ObsidianApp {
             default_state_path()
         };
 
-        let mut persisted = if let Some(p) = state_path.as_ref() {
-            match std::fs::read_to_string(p) {
-                Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
-                    Ok(st) => st,
-                    Err(_) => {
-                        let bak = p.with_extension(format!(
-                            "json.corrupt.{}",
-                            chrono::Utc::now().timestamp()
-                        ));
-                        let _ = std::fs::copy(p, &bak);
-                        initial_state()
-                    }
-                },
-                Err(_) => initial_state(),
-            }
+        // On Android, offload cold-start disk I/O, state.json parsing, PBKDF2 migration,
+        // journal replay, and live session startup to a background thread so `eframe`
+        // renders Frame 1 immediately and `NativeActivity` never triggers a startup ANR.
+        let async_android_startup = cfg!(target_os = "android") && !is_screenshot;
+        let (startup_load_rx, sync_payload) = if async_android_startup {
+            let (tx, rx) = std::sync::mpsc::channel::<StartupLoadPayload>();
+            let bg_state_path = state_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("onyxhub-startup-load".to_owned())
+                .spawn(move || {
+                    let payload = prepare_persisted_state(bg_state_path.as_ref(), false);
+                    let _ = tx.send(payload);
+                });
+            (Some(rx), None)
         } else {
-            initial_state()
-        };
-        if persisted.settings.app_lock_enabled
-            && !persisted.settings.app_lock_pin.trim().is_empty()
-            && !persisted.settings.app_lock_pin.starts_with("pbkdf2$")
-        {
-            persisted.settings.app_lock_pin =
-                crate::model::hash_app_lock_pin(&persisted.settings.app_lock_pin);
-        }
-
-        // Compute the highest existing ID across all persisted entities so `alloc_id()`
-        // NEVER collides after a restart, and self-heal any duplicate account IDs already
-        // saved in state.json (which previously caused clicking one web app to open another).
-        let mut max_id: u64 = 10_000;
-        for acc in &persisted.accounts {
-            max_id = max_id.max(acc.id);
-            for chat in &acc.chats {
-                max_id = max_id.max(chat.id);
-                for msg in &chat.messages {
-                    max_id = max_id.max(msg.id);
-                }
-            }
-        }
-        for dl in &persisted.downloads {
-            max_id = max_id.max(dl.id);
-        }
-        let mut healed_ids = false;
-        let mut seen_acc_ids: HashSet<u64> = HashSet::new();
-        for acc in &mut persisted.accounts {
-            if !seen_acc_ids.insert(acc.id) {
-                max_id += 1;
-                acc.id = max_id;
-                seen_acc_ids.insert(acc.id);
-                healed_ids = true;
-            }
-            let mut seen_chat_ids: HashSet<u64> = HashSet::new();
-            for chat in &mut acc.chats {
-                if !seen_chat_ids.insert(chat.id) {
-                    max_id += 1;
-                    chat.id = max_id;
-                    seen_chat_ids.insert(chat.id);
-                    healed_ids = true;
-                }
-            }
-        }
-
-        // Ensure logged-out or unlinked WhatsApp accounts never keep stale chats on disk/screen
-        for acc in &mut persisted.accounts {
-            if acc.provider == AccountProvider::WhatsApp {
-                if !has_saved_session(acc.id) {
-                    acc.chats.clear();
-                    acc.active_chat_id = None;
-                    acc.contact_names.clear();
-                    acc.lid_pn_map.clear();
-                    acc.live_synced = false;
-                    acc.phone = "Not linked".to_owned();
-                } else if !acc.live_synced {
-                    acc.chats.retain(|c| c.wa_jid.is_some());
-                    if acc
-                        .active_chat_id
-                        .is_some_and(|id| !acc.chats.iter().any(|c| c.id == id))
-                    {
-                        acc.active_chat_id = acc.chats.first().map(|c| c.id);
-                    }
-                }
-            }
-            if acc.provider == AccountProvider::WhatsApp {
-                if sanitize_account_lid_pn_state(acc) {
-                    healed_ids = true;
-                }
-                let before_len = acc.chats.len();
-                merge_duplicate_chats(acc);
-                if acc.chats.len() != before_len {
-                    healed_ids = true;
-                }
-            }
-        }
-        persisted.downloads.retain(|d| {
-            !matches!(
-                d.filename.as_str(),
-                "Courier_Manifest.pdf" | "Release_Checklist_v2.pdf" | "Obsidian_UI_Specs.pdf"
+            (
+                None,
+                Some(prepare_persisted_state(state_path.as_ref(), is_screenshot)),
             )
-        });
+        };
+
+        let (mut persisted, healed_ids, max_id, replayed_journal, journal_seq) =
+            if let Some(p) = sync_payload {
+                (
+                    p.persisted,
+                    p.healed_ids,
+                    p.max_id,
+                    p.replayed_journal,
+                    p.journal_seq,
+                )
+            } else {
+                (initial_state(), false, 10_000, Vec::new(), 0)
+            };
 
         let floating_open = persisted.settings.floating_panel_enabled
             && matches!(
@@ -612,15 +679,16 @@ impl ObsidianApp {
                 crate::model::FloatingPanelMode::Always
             );
 
-        let locked = persisted.settings.app_lock_enabled && !is_screenshot;
+        let locked = persisted.settings.app_lock_enabled && !is_screenshot && !async_android_startup;
         let start_hidden_to_tray =
             start_background && !is_screenshot && persisted.settings.run_in_background;
         if start_hidden_to_tray {
             persisted.settings.show_tray_icon = true;
             persisted.settings.close_to_tray = true;
         }
-        let show_tray_on_start = !is_screenshot && persisted.settings.show_tray_icon;
-        let live = if is_screenshot {
+        let show_tray_on_start =
+            !is_screenshot && !async_android_startup && persisted.settings.show_tray_icon;
+        let live = if is_screenshot || async_android_startup {
             None
         } else {
             crate::live::mark_ui_attached();
@@ -763,12 +831,12 @@ impl ObsidianApp {
             scheduled_modal_open: false,
             scroll_to_msg_id: None,
             highlight_msg: None,
-            update_state: if is_screenshot {
+            update_state: if is_screenshot || async_android_startup {
                 UpdateCheckState::Idle
             } else {
                 UpdateCheckState::Checking
             },
-            update_rx: if is_screenshot {
+            update_rx: if is_screenshot || async_android_startup {
                 None
             } else {
                 Some(check_github_updates_async(env!("CARGO_PKG_VERSION")))
@@ -893,7 +961,7 @@ impl ObsidianApp {
             lock_failed_attempts: 0,
             lock_cooldown_until: None,
             last_activity_at: Instant::now(),
-            journal_drained_seq: live_journal_seq(),
+            journal_drained_seq: journal_seq,
 
             view_anim_start: -10.0,
             settings_anim_start: -10.0,
@@ -942,6 +1010,7 @@ impl ObsidianApp {
             last_time_sec: 0.0,
 
             state_path,
+            startup_load_rx,
             screenshot_path,
             screenshot_started: std::time::Instant::now(),
             frames_drawn: 0,
@@ -951,158 +1020,165 @@ impl ObsidianApp {
             dirty: healed_ids,
         };
 
-        // Only seed default accounts on brand-new launch (no saved state.json yet).
-        // If the user explicitly deleted all accounts, allow staying at 0 accounts cleanly.
-        if app.state_path.as_ref().is_none_or(|p| !p.exists()) && app.accounts.is_empty() {
-            let fallback = initial_state();
-            app.accounts = fallback.accounts;
-            app.active_account_id = fallback.active_account_id;
-        }
-
-        // Replay any inbound WhatsApp messages/edits/revokes written to the durable
-        // background journal before the last state.json save completed.
-        if !is_screenshot {
-            let replayed = load_live_journal();
-            if !replayed.is_empty() {
-                for ev in replayed {
-                    match ev {
-                        JournalEvent::InboundMessage {
-                            account_id,
-                            chat_jid,
-                            alt_jid,
-                            chat_name,
-                            is_group,
-                            msg,
-                        } => {
-                            app.ingest_inbound_message(
-                                account_id, chat_jid, alt_jid, chat_name, is_group, *msg, true,
-                            );
-                        }
-                        JournalEvent::MessageEdited {
-                            account_id,
-                            chat_jid,
-                            alt_jid,
-                            target_wa_id,
-                            new_body,
-                        } => {
-                            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == account_id)
-                            {
-                                if let Some(chat) = acc.chats.iter_mut().find(|c| {
-                                    chat_matches_jid(
-                                        c,
-                                        &chat_jid,
-                                        alt_jid.as_deref(),
-                                        &acc.lid_pn_map,
-                                    )
-                                }) {
-                                    if let Some(m) = chat
-                                        .messages
-                                        .iter_mut()
-                                        .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
-                                    {
-                                        m.body = new_body;
-                                        m.edited = true;
-                                        app.dirty = true;
-                                    }
-                                }
-                            }
-                        }
-                        JournalEvent::MessageRevoked {
-                            account_id,
-                            chat_jid,
-                            alt_jid,
-                            target_wa_id,
-                        } => {
-                            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == account_id)
-                            {
-                                if let Some(chat) = acc.chats.iter_mut().find(|c| {
-                                    chat_matches_jid(
-                                        c,
-                                        &chat_jid,
-                                        alt_jid.as_deref(),
-                                        &acc.lid_pn_map,
-                                    )
-                                }) {
-                                    if let Some(m) = chat
-                                        .messages
-                                        .iter_mut()
-                                        .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
-                                    {
-                                        m.body = "This message was deleted".to_owned();
-                                        m.media_path = None;
-                                        m.media_caption = None;
-                                        m.media_spec = None;
-                                        m.attachment = None;
-                                        m.voice_note = None;
-                                        m.location = None;
-                                        m.contact_card = None;
-                                        m.poll = None;
-                                        m.voice_transcript = None;
-                                        m.translated_body = None;
-                                        m.reactions.clear();
-                                        app.dirty = true;
-                                    }
-                                }
-                            }
-                        }
-                        JournalEvent::ReactionReceived {
-                            account_id,
-                            chat_jid,
-                            alt_jid,
-                            target_wa_id,
-                            emoji,
-                        } => {
-                            app.apply_incoming_reaction(
-                                account_id,
-                                &chat_jid,
-                                alt_jid.as_deref(),
-                                &target_wa_id,
-                                &emoji,
-                            );
-                        }
-                    }
-                }
+        if !is_screenshot && !async_android_startup {
+            app.replay_journal_events(replayed_journal);
+            if app.settings.unified_chat && app.focus_unified_chat_if_needed() {
+                app.dirty = true;
             }
-        }
-
-        if app.settings.unified_chat && app.focus_unified_chat_if_needed() {
-            app.dirty = true;
-        }
-
-        // Auto-go-live on normal launch (skipped during automated `--screenshot`):
-        // - Every enabled WhatsApp account with a saved session reconnects (or reuses an
-        //   already-live background service connection).
-        // - If the active WhatsApp account is not linked yet, start connecting immediately so
-        //   its live QR code renders directly inside the main workspace pane.
-        if !is_screenshot {
-            sweep_old_shared_inbox_files();
-            #[cfg(target_os = "android")]
-            crate::android_bridge::set_android_background_enabled(app.settings.run_in_background);
-            if !app.accounts.is_empty() {
-                let saved_ids: Vec<u64> = app
-                    .accounts
-                    .iter()
-                    .filter(|a| {
-                        a.provider == AccountProvider::WhatsApp
-                            && a.enabled
-                            && has_saved_session(a.id)
-                    })
-                    .map(|a| a.id)
-                    .collect();
-                for id in &saved_ids {
-                    app.ensure_live_connected(*id);
-                }
-                let active_id = app.active_account_id;
-                let active_is_wa = app.accounts.iter().any(|a| {
-                    a.id == active_id && a.provider == AccountProvider::WhatsApp && a.enabled
-                });
-                if active_is_wa && !saved_ids.contains(&active_id) {
-                    app.start_live_connect(active_id, false);
-                }
-            }
+            app.start_live_accounts_after_load();
         }
 
         app
+    }
+
+    fn replay_journal_events(&mut self, replayed: Vec<JournalEvent>) {
+        if replayed.is_empty() {
+            return;
+        }
+        for ev in replayed {
+            match ev {
+                JournalEvent::InboundMessage {
+                    account_id,
+                    chat_jid,
+                    alt_jid,
+                    chat_name,
+                    is_group,
+                    msg,
+                } => {
+                    self.ingest_inbound_message(
+                        account_id, chat_jid, alt_jid, chat_name, is_group, *msg, true,
+                    );
+                }
+                JournalEvent::MessageEdited {
+                    account_id,
+                    chat_jid,
+                    alt_jid,
+                    target_wa_id,
+                    new_body,
+                } => {
+                    if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                        if let Some(chat) = acc.chats.iter_mut().find(|c| {
+                            chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
+                        }) {
+                            if let Some(m) = chat
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
+                            {
+                                m.body = new_body;
+                                m.edited = true;
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                JournalEvent::MessageRevoked {
+                    account_id,
+                    chat_jid,
+                    alt_jid,
+                    target_wa_id,
+                } => {
+                    if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                        if let Some(chat) = acc.chats.iter_mut().find(|c| {
+                            chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
+                        }) {
+                            if let Some(m) = chat
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
+                            {
+                                m.body = "This message was deleted".to_owned();
+                                m.media_path = None;
+                                m.media_caption = None;
+                                m.media_spec = None;
+                                m.attachment = None;
+                                m.voice_note = None;
+                                m.location = None;
+                                m.contact_card = None;
+                                m.poll = None;
+                                m.voice_transcript = None;
+                                m.translated_body = None;
+                                m.reactions.clear();
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                JournalEvent::ReactionReceived {
+                    account_id,
+                    chat_jid,
+                    alt_jid,
+                    target_wa_id,
+                    emoji,
+                } => {
+                    self.apply_incoming_reaction(
+                        account_id,
+                        &chat_jid,
+                        alt_jid.as_deref(),
+                        &target_wa_id,
+                        &emoji,
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_live_accounts_after_load(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android_bridge::set_android_background_enabled(self.settings.run_in_background);
+        if !self.accounts.is_empty() {
+            let saved_ids: Vec<u64> = self
+                .accounts
+                .iter()
+                .filter(|a| {
+                    a.provider == AccountProvider::WhatsApp && a.enabled && has_saved_session(a.id)
+                })
+                .map(|a| a.id)
+                .collect();
+            for id in &saved_ids {
+                self.ensure_live_connected(*id);
+            }
+            let active_id = self.active_account_id;
+            let active_is_wa = self.accounts.iter().any(|a| {
+                a.id == active_id && a.provider == AccountProvider::WhatsApp && a.enabled
+            });
+            if active_is_wa && !saved_ids.contains(&active_id) {
+                self.start_live_connect(active_id, false);
+            }
+        }
+    }
+
+    fn finish_async_startup(&mut self, payload: StartupLoadPayload, ctx: &egui::Context) {
+        self.settings = payload.persisted.settings;
+        self.accounts = payload.persisted.accounts;
+        self.active_account_id = payload.persisted.active_account_id;
+        self.downloads = payload.persisted.downloads;
+        self.scheduled_messages = payload.persisted.scheduled_messages;
+        self.reminders = payload.persisted.reminders;
+        self.next_id = self.next_id.max(payload.max_id);
+        self.dirty = payload.healed_ids;
+        self.locked = self.settings.app_lock_enabled;
+        self.last_activity_at = Instant::now();
+        self.journal_drained_seq = payload.journal_seq;
+        self.mobile_inbox_account = if self.settings.unified_chat {
+            None
+        } else {
+            Some(self.active_account_id)
+        };
+        self.last_applied_palette_key = None;
+
+        self.replay_journal_events(payload.replayed_journal);
+        if self.settings.unified_chat && self.focus_unified_chat_if_needed() {
+            self.dirty = true;
+        }
+
+        crate::live::mark_ui_attached();
+        crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
+        self.live = Some(LiveManager::spawn());
+        self.start_live_accounts_after_load();
+        self.update_state = UpdateCheckState::Checking;
+        self.update_rx = Some(check_github_updates_async(env!("CARGO_PKG_VERSION")));
+        ctx.request_repaint();
     }
 
     pub fn link_status(&self, account_id: u64) -> LiveLinkStatus {
@@ -1457,12 +1533,19 @@ impl ObsidianApp {
             crate::android_bridge::stop_pairing_keepalive();
         }
         let seq_before_drain = live_journal_seq();
-        let events = if let Some(live) = &self.live {
+        let (events, has_more) = if let Some(live) = &self.live {
             live.waker.set_ctx(ctx.clone());
-            live.drain_events()
+            if cfg!(target_os = "android") {
+                live.drain_events_limited(16)
+            } else {
+                (live.drain_events(), false)
+            }
         } else {
             return;
         };
+        if has_more {
+            ctx.request_repaint();
+        }
         self.journal_drained_seq = self.journal_drained_seq.max(seq_before_drain);
 
         let mut accounts_need_sender_refresh: Vec<u64> = Vec::new();
@@ -5937,6 +6020,20 @@ impl ObsidianApp {
     }
 
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.startup_load_rx {
+            match rx.try_recv() {
+                Ok(payload) => {
+                    self.startup_load_rx = None;
+                    self.finish_async_startup(payload, ctx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.startup_load_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return;
+                }
+            }
+        }
         self.window_focused =
             ctx.input(|i| i.focused) || crate::android_bridge::is_native_composer_window_focused();
         self.pump_full_history_sync();
@@ -6414,7 +6511,11 @@ impl ObsidianApp {
             self.last_activity_at = Instant::now();
             ctx.request_repaint();
         }
-        if self.screenshot_path.is_none() && !self.locked {
+        if self.screenshot_path.is_none()
+            && !self.locked
+            && self.frames_drawn >= 5
+            && self.startup_load_rx.is_none()
+        {
             if let Some(share) = crate::android_bridge::poll_android_incoming_share() {
                 self.pending_incoming_share = Some(share);
                 self.share_picker_query.clear();

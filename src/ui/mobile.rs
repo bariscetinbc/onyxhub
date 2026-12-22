@@ -780,6 +780,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             if cfg!(target_os = "android")
                 && app.screenshot_path.is_none()
+                && app.frames_drawn >= 8
                 && !app.settings.battery_opt_banner_dismissed
                 && !crate::android_bridge::android_is_ignoring_battery_optimizations()
             {

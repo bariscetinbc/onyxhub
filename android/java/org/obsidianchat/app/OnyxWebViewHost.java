@@ -56,11 +56,15 @@ public final class OnyxWebViewHost {
     private static long activeAccountId = -1L;
     private static long popupOwnerAccountId = -1L;
     private static long syncGeneration = 0L;
+    private static volatile boolean sWebViewInitialized = false;
 
     private OnyxWebViewHost() {
     }
 
     public static void clearSessionData() {
+        if (!sWebViewInitialized) {
+            return;
+        }
         try {
             CookieManager cm = CookieManager.getInstance();
             if (cm != null) {
@@ -79,6 +83,9 @@ public final class OnyxWebViewHost {
     }
 
     public static void flushCookies() {
+        if (!sWebViewInitialized) {
+            return;
+        }
         try {
             CookieManager cm = CookieManager.getInstance();
             if (cm != null) {
@@ -89,6 +96,9 @@ public final class OnyxWebViewHost {
     }
 
     public static void onHostPause() {
+        if (!sWebViewInitialized || (WEB_VIEWS.isEmpty() && POPUPS.isEmpty())) {
+            return;
+        }
         for (WebView wv : WEB_VIEWS.values()) {
             try {
                 wv.onPause();
@@ -104,6 +114,9 @@ public final class OnyxWebViewHost {
     }
 
     public static void onHostResume() {
+        if (!sWebViewInitialized || (WEB_VIEWS.isEmpty() && POPUPS.isEmpty())) {
+            return;
+        }
         for (WebView wv : WEB_VIEWS.values()) {
             try {
                 wv.onResume();
@@ -718,6 +731,7 @@ public final class OnyxWebViewHost {
         String parentUa = parent != null && parent.getSettings() != null
             ? parent.getSettings().getUserAgentString()
             : null;
+        sWebViewInitialized = true;
         final WebView popup = new WebView(activity);
         configureWebViewDefaults(popup, parentUa);
         popup.setWebChromeClient(buildWebChromeClient(activity, accountId));
@@ -842,6 +856,7 @@ public final class OnyxWebViewHost {
         final long accountId,
         String initialUrl
     ) {
+        sWebViewInitialized = true;
         WebView wv = new WebView(activity);
         String defaultUa = wv.getSettings() != null ? wv.getSettings().getUserAgentString() : null;
         configureWebViewDefaults(wv, chooseUserAgent(initialUrl, defaultUa));

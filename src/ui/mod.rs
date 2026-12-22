@@ -118,10 +118,33 @@ impl eframe::App for ObsidianApp {
             }
         }
 
+        // Poll desktop services (and finish async Android startup hydration once ready)
+        self.poll_background_services(&ctx);
+        if self.startup_load_rx.is_some() {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(egui::Color32::from_rgb(0x0A, 0x0C, 0x0F)))
+                .show(ui, |ui| {
+                    let center = ui.max_rect().center();
+                    crate::theme::paint_zap_account_badge(
+                        ui.painter(),
+                        egui::pos2(center.x, center.y - 24.0),
+                        28.0,
+                        egui::Color32::from_rgb(0xE5, 0x19, 0x2B),
+                        true,
+                    );
+                    ui.painter().text(
+                        egui::pos2(center.x, center.y + 24.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Starting OnyxHub…",
+                        egui::FontId::proportional(15.0),
+                        egui::Color32::from_rgb(0xC9, 0xD1, 0xD9),
+                    );
+                });
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        }
         // Drain live WhatsApp events (QR codes, history sync, incoming messages, typing, receipts)
         self.poll_live_events(&ctx);
-        // Poll desktop services (decoded images, file picker, GitHub update check, tray, window title)
-        self.poll_background_services(&ctx);
         // Keep polling gently ONLY when background tasks need wakeups; avoid hammering GPU when idle
         if self.screenshot_path.is_none() {
             if self.has_pending_image_decodes()
